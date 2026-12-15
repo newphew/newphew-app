@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Newphew
+Comment=Newphew
+Exec=newphew
+Icon=newphew
+Categories=Utility;
+Terminal=false

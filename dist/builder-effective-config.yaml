@@ -1,0 +1,14 @@
+directories:
+  output: dist
+  buildResources: build
+appId: com.newphew.app
+productName: Newphew
+win:
+  icon: icon.ico
+files:
+  - filter:
+      - index.html
+      - main.js
+      - icon.png
+      - icon.ico
+electronVersion: 45.7.0

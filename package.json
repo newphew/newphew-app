@@ -1,0 +1,27 @@
+{
+  "name": "newphew",
+  "version": "1.0.0",
+  "main": "main.js",
+  "description": "Newphew",
+  "scripts": {
+    "start": "electron .",
+    "build": "electron-builder --win portable"
+  },
+  "devDependencies": {
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.newphew.app",
+    "productName": "Newphew",
+    "win": {
+      "icon": "icon.ico"
+    },
+    "files": [
+      "index.html",
+      "main.js",
+      "icon.png",
+      "icon.ico"
+    ]
+  }
+}

@@ -57,12 +57,12 @@ impl Scene {
         fb
     }
 
-    pub fn draw_fps(&self, fb: &mut [u32], w: usize, h: usize, fps: f64, frame_time_ms: f64) {
+    pub fn draw_fps(&self, fb: &mut [u32], w: usize, h: usize, fps: f64, frame_time_ms: f64, circles: usize, events: usize) {
         if w == 0 || h == 0 {
             return;
         }
 
-        let text = format!("{fps:.1} FPS | {frame_time_ms:.1} ms");
+        let text = format!("{fps:.1} FPS | {frame_time_ms:.1} ms | {circles} circles | {events} events");
         let font_size = 16.0;
         let Some(line_metrics) = self.font.horizontal_line_metrics(font_size) else {
             return;
@@ -322,7 +322,7 @@ mod tests {
         let scene = Scene::new();
         let (w, h) = (240usize, 80usize);
         let mut fb = vec![0; w * h];
-        scene.draw_fps(&mut fb, w, h, 29.9, 33.4);
+        scene.draw_fps(&mut fb, w, h, 29.9, 33.4, 12, 3);
         assert_eq!(fb[8 * w + 8], pack(INK));
         assert!(fb.iter().any(|&pixel| pixel == pack(WHITE)));
     }

@@ -33,6 +33,15 @@ To keep the runner available while this Mac is on, install and start it as a ser
 
 Only register a runner with repositories and workflows you trust; workflow code will execute on this Mac.
 
+If the Mac runner is unavailable, you can build and upload the Mac ZIP yourself, then dispatch the workflow using that ZIP:
+
+    TAG=v2.1.0
+    bash packaging/make-macos-app.sh
+    gh release create "$TAG" dist/newphew-macos-universal.zip --draft --title "$TAG" --notes "Mac build uploaded for release workflow"
+    gh workflow run release.yml --ref "$TAG" -f tag="$TAG" -f use_uploaded_macos_zip=true
+
+If a draft release for the tag already exists, upload or replace its ZIP with `gh release upload "$TAG" dist/newphew-macos-universal.zip --clobber` instead of `gh release create`. The ZIP must be attached to that draft release before dispatching. Cancel any tag-triggered run that is still queued for the unavailable Mac runner.
+
 Linux build deps: `curl libasound2-dev libx11-dev libxkbcommon-dev libwayland-dev`.
 Linux runtime: ALSA (`libasound.so.2`), plus X11 or Wayland.
 

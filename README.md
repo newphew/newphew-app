@@ -22,6 +22,17 @@ A tiny single-window app that does the do
 | macOS | `Newphew.app` (universal) | `bash packaging/make-macos-app.sh` on a Mac |
 | Linux | `newphew-linux-x64.tar.gz` & `newphew-linux-x64.AppImage` | `cargo build --release`, then `bash packaging/make-linux-packages.sh` |
 
+### macOS release workflow
+
+The release workflow builds the universal Mac app on a self-hosted Mac runner. To set it up, open the repository's **Settings → Actions → Runners → New self-hosted runner**, select macOS, and follow GitHub's [runner setup instructions](https://docs.github.com/en/actions/hosting-your-own-runners/managing-self-hosted-runners/adding-self-hosted-runners). Keep the default `self-hosted` and `macOS` labels so the workflow can find it. The runner user needs Rustup and Xcode Command Line Tools available on its `PATH`.
+
+To keep the runner available while this Mac is on, install and start it as a service from the runner directory:
+
+    ./svc.sh install
+    ./svc.sh start
+
+Only register a runner with repositories and workflows you trust; workflow code will execute on this Mac.
+
 Linux build deps: `curl libasound2-dev libx11-dev libxkbcommon-dev libwayland-dev`.
 Linux runtime: ALSA (`libasound.so.2`), plus X11 or Wayland.
 

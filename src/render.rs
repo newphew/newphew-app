@@ -1,10 +1,3 @@
-//! Draws the scene: the mascot image fitted to the largest centred square, with
-//! the "Newphew" title (white fill, dark-green outline and drop shadow) over it.
-//!
-//! The layout mirrors the original page: green background, a square box of
-//! `min(width, height)`, title font size 14% of the box, its line box ending 6%
-//! above the bottom, 2px stroke and a 3px/3px hard shadow.
-
 use fontdue::{Font, FontSettings};
 use image::imageops::{self, FilterType};
 use image::RgbImage;
@@ -34,11 +27,11 @@ pub struct Scene {
 
 impl Scene {
     pub fn new() -> Self {
-        let image =
-            image::load_from_memory_with_format(IMAGE, image::ImageFormat::Png)
-                .expect("embedded PNG must decode")
-                .to_rgb8();
-        let font = Font::from_bytes(FONT, FontSettings::default()).expect("embedded font must parse");
+        let image = image::load_from_memory_with_format(IMAGE, image::ImageFormat::Png)
+            .expect("embedded PNG must decode")
+            .to_rgb8();
+        let font =
+            Font::from_bytes(FONT, FontSettings::default()).expect("embedded font must parse");
         Scene { image, font }
     }
 
@@ -64,10 +57,76 @@ impl Scene {
         fb
     }
 
+    pub fn draw_fps(&self, fb: &mut [u32], w: usize, h: usize, fps: f64, frame_time_ms: f64) {
+        if w == 0 || h == 0 {
+            return;
+        }
+
+        let text = format!("{fps:.1} FPS | {frame_time_ms:.1} ms");
+        let font_size = 16.0;
+        let Some(line_metrics) = self.font.horizontal_line_metrics(font_size) else {
+            return;
+        };
+        let chars: Vec<char> = text.chars().collect();
+        let mut pens = Vec::with_capacity(chars.len());
+        let mut text_width = 0.0;
+        for (i, &character) in chars.iter().enumerate() {
+            pens.push(text_width);
+            text_width += self.font.metrics(character, font_size).advance_width;
+            if let Some(&next) = chars.get(i + 1) {
+                text_width += self
+                    .font
+                    .horizontal_kern(character, next, font_size)
+                    .unwrap_or(0.0);
+            }
+        }
+
+        let (left, top, padding) = (8usize.min(w), 8usize.min(h), 6usize);
+        let panel_width = (text_width.ceil() as usize + padding * 2).min(w - left);
+        let panel_height = (line_metrics.new_line_size.ceil() as usize + padding * 2).min(h - top);
+        for y in top..top + panel_height {
+            for x in left..left + panel_width {
+                fb[y * w + x] = pack(INK);
+            }
+        }
+
+        let baseline = top as f32 + padding as f32 + line_metrics.ascent;
+        for (&character, &pen) in chars.iter().zip(&pens) {
+            let (metrics, bitmap) = self.font.rasterize(character, font_size);
+            if metrics.width == 0 || metrics.height == 0 {
+                continue;
+            }
+            let gx = (left as f32 + padding as f32 + pen).round() as isize + metrics.xmin as isize;
+            let gy = baseline.round() as isize - metrics.ymin as isize - metrics.height as isize;
+            for row in 0..metrics.height {
+                let y = gy + row as isize;
+                if y < top as isize || y >= (top + panel_height) as isize {
+                    continue;
+                }
+                for col in 0..metrics.width {
+                    let x = gx + col as isize;
+                    if x < left as isize || x >= (left + panel_width) as isize {
+                        continue;
+                    }
+                    let alpha = bitmap[row * metrics.width + col] as f32 / 255.0;
+                    if alpha == 0.0 {
+                        continue;
+                    }
+                    let pixel = &mut fb[y as usize * w + x as usize];
+                    let mut color = unpack(*pixel);
+                    blend(&mut color, WHITE, alpha);
+                    *pixel = pack_f(color);
+                }
+            }
+        }
+    }
+
     fn draw_title(&self, fb: &mut [u32], w: usize, h: usize, side: usize, y0: usize) {
         let ss = SS as f32;
         let big = side as f32 * TITLE_SIZE * ss; // font size in supersampled pixels
-        let Some(lm) = self.font.horizontal_line_metrics(big) else { return };
+        let Some(lm) = self.font.horizontal_line_metrics(big) else {
+            return;
+        };
 
         // Line box ends TITLE_BOTTOM above the box bottom; the baseline sits
         // below the half-leading plus the ascent.
@@ -111,7 +170,9 @@ impl Scene {
                 continue;
             }
             let gx = (text_left * ss + pen - (rx0 * SS) as f32).round() as isize + m.xmin as isize;
-            let gy = ((baseline - ry0 as f32) * ss).round() as isize - m.ymin as isize - m.height as isize;
+            let gy = ((baseline - ry0 as f32) * ss).round() as isize
+                - m.ymin as isize
+                - m.height as isize;
             for row in 0..m.height {
                 let y = gy + row as isize;
                 if y < 0 || y >= mh as isize {
@@ -215,7 +276,11 @@ fn pack_f(c: [f32; 3]) -> u32 {
 
 #[inline]
 fn unpack(p: u32) -> [f32; 3] {
-    [((p >> 16) & 0xFF) as f32, ((p >> 8) & 0xFF) as f32, (p & 0xFF) as f32]
+    [
+        ((p >> 16) & 0xFF) as f32,
+        ((p >> 8) & 0xFF) as f32,
+        (p & 0xFF) as f32,
+    ]
 }
 
 #[cfg(test)]
@@ -250,5 +315,15 @@ mod tests {
         let strip = &fb[(h * 78 / 100) * w..(h * 96 / 100) * w];
         assert!(strip.contains(&pack(WHITE)), "no white title fill found");
         assert!(strip.contains(&pack(INK)), "no title outline found");
+    }
+
+    #[test]
+    fn fps_overlay_draws_a_panel_and_text() {
+        let scene = Scene::new();
+        let (w, h) = (240usize, 80usize);
+        let mut fb = vec![0; w * h];
+        scene.draw_fps(&mut fb, w, h, 29.9, 33.4);
+        assert_eq!(fb[8 * w + 8], pack(INK));
+        assert!(fb.iter().any(|&pixel| pixel == pack(WHITE)));
     }
 }

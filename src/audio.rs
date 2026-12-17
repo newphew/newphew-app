@@ -1,9 +1,4 @@
-//! Optional smack sound effects.
-//!
-//! `smack1` and `smack2` (mp3, wav, ogg or flac) placed in `assets/` at build
-//! time are baked into the executable. Any that weren't are looked up on disk at
-//! startup. Each one that is missing or undecodable is skipped, and when none
-//! are usable the app simply runs without audio.
+//! smack sound effects.
 
 use std::env;
 use std::fs;
@@ -45,7 +40,6 @@ impl Smacks {
 
     pub fn play_random(&mut self) {
         let bytes = self.sounds[fastrand::usize(0..self.sounds.len())].clone();
-        // Cut off whatever is still playing so a fresh smack always starts immediately.
         if let Some(old) = self.current.take() {
             old.stop();
         }

@@ -1,1 +1,0 @@
-{"rustc":13383937098559836816,"features":"","declared_features":"","target":0,"profile":0,"path":0,"deps":[[13811266442982069238,"build_script_build",false,10040650033589851315]],"local":[{"RerunIfChanged":{"output":"aarch64-apple-darwin/release/build/newphew/49898f6ab8203824/run/stdout","paths":["assets","build.rs"]}}],"rustflags":[],"config":0,"compile_kind":0}

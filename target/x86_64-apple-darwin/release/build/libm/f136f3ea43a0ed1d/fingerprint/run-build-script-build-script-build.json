@@ -1,1 +1,0 @@
-{"rustc":13383937098559836816,"features":"","declared_features":"","target":0,"profile":0,"path":0,"deps":[[8471564120405487369,"build_script_build",false,3730603101653320903]],"local":[{"RerunIfChanged":{"output":"x86_64-apple-darwin/release/build/libm/f136f3ea43a0ed1d/run/stdout","paths":["build.rs","configure.rs"]}}],"rustflags":[],"config":0,"compile_kind":0}

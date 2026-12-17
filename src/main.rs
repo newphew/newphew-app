@@ -95,12 +95,13 @@ fn main() {
         }
 
         if window.is_key_pressed(Key::C, KeyRepeat::No) {
-            let radius = fastrand::f32() * 14.0 + 18.0;
-            let (x, y) = spawn_position(mouse_pos, &circles, w as f32, h as f32, radius);
-            let color = ((fastrand::u8(64..=255) as u32) << 16)
-                | ((fastrand::u8(64..=255) as u32) << 8)
-                | fastrand::u8(64..=255) as u32;
-            circles.push(Circle::new(x, y, radius, color));
+            let count = if window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift)
+            {
+                9
+            } else {
+                1
+            };
+            spawn_circles(&mut circles, mouse_pos, w as f32, h as f32, count);
         }
 
         if click {
@@ -153,7 +154,15 @@ fn main() {
         if show_fps {
             let frame_time_ms = frame_time.as_secs_f64() * 1000.0;
             let fps = 1.0 / frame_time.as_secs_f64().max(0.000_001);
-            scene.draw_fps(&mut frame, w, h, fps, frame_time_ms, circles.len(), world.events);
+            scene.draw_fps(
+                &mut frame,
+                w,
+                h,
+                fps,
+                frame_time_ms,
+                circles.len(),
+                world.events,
+            );
         }
         window
             .update_with_buffer(&frame, w, h)
@@ -202,6 +211,40 @@ fn spawn_position(
         x.clamp(radius, (w - radius).max(radius)),
         y.clamp(radius, (h - radius).max(radius)),
     )
+}
+
+fn spawn_circles(
+    circles: &mut Vec<Circle>,
+    mouse_pos: Option<(f32, f32)>,
+    w: f32,
+    h: f32,
+    count: usize,
+) {
+    let anchor_y = mouse_pos
+        .and_then(|(x, y)| circle_at(circles, x, y).map(|i| circles[i].y))
+        .or_else(|| mouse_pos.map(|(_, y)| y))
+        .unwrap_or(0.0);
+    let direction = if anchor_y < h / 2.0 { 1.0 } else { -1.0 };
+    let mut previous = None;
+
+    for _ in 0..count {
+        let radius = fastrand::f32() * 14.0 + 18.0;
+        let (x, y) = previous.map_or_else(
+            || spawn_position(mouse_pos, circles, w, h, radius),
+            |(previous_x, previous_y, previous_radius): (f32, f32, f32)| {
+                (
+                    previous_x.clamp(radius, (w - radius).max(radius)),
+                    (previous_y + direction * (previous_radius + radius))
+                        .clamp(radius, (h - radius).max(radius)),
+                )
+            },
+        );
+        let color = ((fastrand::u8(64..=255) as u32) << 16)
+            | ((fastrand::u8(64..=255) as u32) << 8)
+            | fastrand::u8(64..=255) as u32;
+        circles.push(Circle::new(x, y, radius, color));
+        previous = Some((x, y, radius));
+    }
 }
 
 fn draw_circle(frame: &mut [u32], w: usize, h: usize, circle: &Circle) {
@@ -306,6 +349,25 @@ mod tests {
             spawn_position(Some((50.0, 80.0)), &circles, 100.0, 100.0, 5.0),
             (50.0, 65.0)
         );
+    }
+
+    #[test]
+    fn spawning_nine_circles_places_them_without_initial_overlap() {
+        let mut circles = Vec::new();
+        spawn_circles(&mut circles, Some((250.0, 30.0)), 500.0, 800.0, 9);
+
+        assert_eq!(circles.len(), 9);
+        for i in 0..circles.len() {
+            for j in i + 1..circles.len() {
+                let dx = circles[j].x - circles[i].x;
+                let dy = circles[j].y - circles[i].y;
+                let min_distance = circles[i].radius + circles[j].radius;
+                assert!(
+                    dx * dx + dy * dy >= (min_distance - 0.01).powi(2),
+                    "circles {i} and {j} overlap"
+                );
+            }
+        }
     }
 
     #[test]

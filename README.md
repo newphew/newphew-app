@@ -5,7 +5,8 @@ A tiny single-window app that does the do
 | Input | What it does |
 |---|---|
 | `Space` / `Enter` / left click | SMACK NEPHEW |
-| `C` | Add a falling, randomly coloured circle |
+| `C` | Add one falling, randomly coloured circle |
+| `Shift` + `C` | Add nine falling, randomly coloured circles |
 | Drag a circle | Pick it up and throw it |
 | `F` | Toggle the FPS & frametime display |
 | `P` | Clear all circles |

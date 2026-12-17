@@ -9,6 +9,11 @@ on:
         description: "Release tag (for example v2.0.0-r5)"
         required: true
         type: string
+      use_uploaded_macos_zip:
+        description: "Use the Mac ZIP uploaded to the draft release instead of the self-hosted runner"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -25,11 +30,29 @@ jobs:
         with: { name: windows, path: newphew-windows-x64.exe }
 
   macos:
+    if: inputs.use_uploaded_macos_zip != true
     runs-on: [self-hosted, macOS]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: bash packaging/make-macos-app.sh
+      - uses: actions/upload-artifact@v4
+        with: { name: macos, path: dist/newphew-macos-universal.zip }
+
+  macos_upload:
+    if: github.event_name == 'workflow_dispatch' && inputs.use_uploaded_macos_zip
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download uploaded Mac ZIP
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          mkdir -p dist
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern newphew-macos-universal.zip \
+            --dir dist
       - uses: actions/upload-artifact@v4
         with: { name: macos, path: dist/newphew-macos-universal.zip }
 
@@ -49,8 +72,13 @@ jobs:
             newphew-linux-x64.AppImage
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    needs: [windows, macos, linux]
+    if: >-
+      always() &&
+      (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') &&
+      needs.windows.result == 'success' &&
+      (needs.macos.result == 'success' || needs.macos_upload.result == 'success') &&
+      needs.linux.result == 'success'
+    needs: [windows, macos, macos_upload, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -70,3 +98,4 @@ jobs:
           tag_name: ${{ inputs.tag || github.ref_name }}
           target_commitish: ${{ github.sha }}
           files: out/*
+          overwrite_files: true

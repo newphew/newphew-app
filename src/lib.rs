@@ -18,6 +18,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+#[cfg(not(target_os = "ios"))]
 use sysinfo::System;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -963,7 +964,9 @@ impl App {
     }
 }
 
-fn collect_fps_metadata(gpu_name: &str) -> FpsMetadata {
+/// (operating system with version, total memory in bytes or 0 if unknown)
+#[cfg(not(target_os = "ios"))]
+fn system_info() -> (String, u64) {
     let mut system = System::new();
     system.refresh_memory();
 
@@ -978,6 +981,17 @@ fn collect_fps_metadata(gpu_name: &str) -> FpsMetadata {
         Some(version) => format!("{os_name} {version}"),
         None => os_name,
     };
+    (operating_system, system.total_memory())
+}
+
+/// iOS: sysinfo doesn't build here, and the panel only needs a label.
+#[cfg(target_os = "ios")]
+fn system_info() -> (String, u64) {
+    ("iOS".to_owned(), 0)
+}
+
+fn collect_fps_metadata(gpu_name: &str) -> FpsMetadata {
+    let (operating_system, total_memory) = system_info();
     let architecture = match std::env::consts::ARCH {
         "aarch64" => "ARM64",
         "x86_64" => "x86_64",
@@ -985,7 +999,6 @@ fn collect_fps_metadata(gpu_name: &str) -> FpsMetadata {
         "arm" => "ARM",
         other => other,
     };
-    let total_memory = system.total_memory();
     let total_memory_mb =
         (total_memory > 0).then(|| total_memory.saturating_add(512 * 1024) / (1024 * 1024));
 
@@ -1088,6 +1101,7 @@ fn render_scale_index(scale: RenderScale) -> usize {
     }
 }
 
+#[cfg_attr(target_os = "ios", allow(dead_code))]
 fn normalize_os_name(os_name: String) -> String {
     if os_name == "Darwin" {
         "macOS/Darwin".to_owned()

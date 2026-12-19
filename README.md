@@ -32,6 +32,7 @@ ray traced per pixel against every normal circle.
 | Windows | `newphew.exe` | `cargo build --release` on Windows |
 | macOS | `Newphew.app` (universal) | `bash packaging/make-macos-app.sh` on a Mac |
 | Linux | `newphew-linux-x64.tar.gz` & `newphew-linux-x64.AppImage` | `cargo build --release`, then `bash packaging/make-linux-packages.sh` |
+
 | Android | `newphew-android-arm64.apk` | `bash packaging/make-android-apk.sh` (see below) |
 | iOS | `newphew-ios-arm64.ipa` (unsigned) | `bash packaging/make-ios-ipa.sh` on a Mac with Xcode (see below) |
 
@@ -59,15 +60,18 @@ alone are not enough) and Rust. Then:
 
     bash packaging/make-ios-ipa.sh
 
-This writes `dist-ios/newphew-ios-arm64.ipa` (iOS 14+). The IPA is
-**unsigned on purpose**: install it with a sideloader, which will sign it with your
+This writes `dist-ios/newphew-ios-arm64.ipa` (iOS 14+, override with `NEWPHEW_MIN_IOS`). The IPA is
+**unsigned on purpose**: install it with AltStore, Sideloadly or TrollStore, which sign it with your
 own Apple ID. The touch controls are the same as on Android (the controls bar has the buttons).
 The render-scale setting is stored in the app's `Documents` folder.
 
 ### HDR
 
-On displays with HDR, the scene is presented as extended-range HDR (a 16-bit float
-surface in linear extended sRGB, where 1.0 is SDR white).
+On displays with HDR headroom the scene is presented as extended-range HDR (a 16-bit float
+surface in linear extended sRGB, where 1.0 is SDR white). Lights then get a real punch: direct
+light and glow are brighter, shadows deeper, and the light bodies are drawn several times
+brighter than white, with a smooth highlight roll-off up to what the screen can show. Everything
+up to SDR white, including the menu, looks the same as in SDR.
 
 - **iPhone / iPad**: on by default when the screen has EDR headroom (iOS 16+). The headroom is
   re-read twice a second, since it follows screen brightness.

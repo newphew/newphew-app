@@ -24,6 +24,9 @@ rodio = { version = "0.19", default-features = false, features = ["mp3", "wav", 
 image = { version = "0.25", default-features = false, features = ["png"] }
 fontdue = "0.9"
 fastrand = "2"
+
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+# not on iOS: its process code needs libc calls that iOS doesn't have
 sysinfo = { version = "0.35", default-features = false, features = ["system"] }
 
 [target.'cfg(target_os = "android")'.dependencies]

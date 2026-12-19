@@ -28,7 +28,9 @@ fn embed_sounds() {
     if let Ok(entries) = fs::read_dir(&assets) {
         for entry in entries.flatten() {
             let path = entry.path();
-            let (Some(stem), Some(ext)) = (path.file_stem(), path.extension()) else { continue };
+            let (Some(stem), Some(ext)) = (path.file_stem(), path.extension()) else {
+                continue;
+            };
             let stem = stem.to_string_lossy().to_lowercase();
             let ext = ext.to_string_lossy().to_lowercase();
             if !path.is_file() || !EXTENSIONS.contains(&ext.as_str()) {
@@ -43,10 +45,17 @@ fn embed_sounds() {
     let mut src = String::from("pub static EMBEDDED: [Option<&[u8]>; 2] = [\n");
     for path in &found {
         match path {
-            Some(p) => src.push_str(&format!("    Some(include_bytes!({:?})),\n", p.to_string_lossy())),
+            Some(p) => src.push_str(&format!(
+                "    Some(include_bytes!({:?})),\n",
+                p.to_string_lossy()
+            )),
             None => src.push_str("    None,\n"),
         }
     }
     src.push_str("];\n");
-    fs::write(PathBuf::from(env::var("OUT_DIR").unwrap()).join("embedded_sounds.rs"), src).unwrap();
+    fs::write(
+        PathBuf::from(env::var("OUT_DIR").unwrap()).join("embedded_sounds.rs"),
+        src,
+    )
+    .unwrap();
 }

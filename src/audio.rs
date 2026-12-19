@@ -30,7 +30,12 @@ impl Smacks {
             return None;
         }
         match OutputStream::try_default() {
-            Ok((stream, handle)) => Some(Smacks { _stream: stream, handle, sounds, current: None }),
+            Ok((stream, handle)) => Some(Smacks {
+                _stream: stream,
+                handle,
+                sounds,
+                current: None,
+            }),
             Err(e) => {
                 eprintln!("no audio output available, running without audio ({e})");
                 None
@@ -91,10 +96,14 @@ fn load_sounds(embedded: &[Option<&'static [u8]>; 2], dirs: &[PathBuf]) -> Vec<A
         if embedded.iter().all(Option::is_some) {
             break;
         }
-        let Ok(entries) = fs::read_dir(dir) else { continue };
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
-            let (Some(stem), Some(ext)) = (path.file_stem(), path.extension()) else { continue };
+            let (Some(stem), Some(ext)) = (path.file_stem(), path.extension()) else {
+                continue;
+            };
             let stem = stem.to_string_lossy().to_lowercase();
             let ext = ext.to_string_lossy().to_lowercase();
             if !EXTENSIONS.contains(&ext.as_str()) {

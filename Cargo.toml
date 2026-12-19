@@ -1,16 +1,20 @@
 [package]
 name = "newphew"
-version = "2.1.2"
+version = "2.2.0"
 edition = "2021"
 description = "Newphew"
 build = "build.rs"
 
 [dependencies]
-minifb = "0.27"
+winit = "0.30"
+wgpu = "31"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
 rodio = { version = "0.19", default-features = false, features = ["mp3", "wav", "vorbis", "flac"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 fontdue = "0.9"
 fastrand = "2"
+sysinfo = { version = "0.35", default-features = false, features = ["system"] }
 
 [build-dependencies]
 winresource = "0.1"

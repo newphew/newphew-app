@@ -8,7 +8,7 @@ A tiny single-window app that does the do
 | `C` | Add one falling, randomly coloured circle |
 | `Shift` + `C` | Add nine falling, randomly coloured circles |
 | `R` | Add one tiny light (a full-brightness random colour) |
-| `Shift` + `R` | Add nine tiny lights (up to 64 alive at once) |
+| `Shift` + `R` | Add nine tiny lights (up to 32 alive at once) |
 | Drag a circle | Pick it up and throw it |
 | `F` | Toggle FPS, frametime, movement count, system info, and render size |
 | `P` | Clear all circles and lights |

@@ -22,11 +22,30 @@ pub struct Circle {
     pub angular_velocity: f32,
     pub radius: f32,
     pub color: u32,
+    /// Emits light instead of blocking it.
+    pub emissive: bool,
 }
 
 impl Circle {
     pub fn new(x: f32, y: f32, radius: f32, color: u32) -> Self {
-        Self { x, y, vx: 0.0, vy: 0.0, angular_velocity: 0.0, radius, color }
+        Self {
+            x,
+            y,
+            vx: 0.0,
+            vy: 0.0,
+            angular_velocity: 0.0,
+            radius,
+            color,
+            emissive: false,
+        }
+    }
+
+    /// A tiny light source; it is a normal physics body but glows rather than casts shadows.
+    pub fn light(x: f32, y: f32, color: u32) -> Self {
+        Self {
+            emissive: true,
+            ..Self::new(x, y, crate::light::LIGHT_RADIUS, color)
+        }
     }
 }
 
@@ -95,7 +114,11 @@ impl World {
                 let (dx, dy) = (tx - c.x, ty - c.y);
                 let dist = dx.hypot(dy);
                 let max_move = c.radius * 0.9;
-                let k = if dist > max_move { max_move / dist } else { 1.0 };
+                let k = if dist > max_move {
+                    max_move / dist
+                } else {
+                    1.0
+                };
                 c.vx = dx * k / STEP;
                 c.vy = dy * k / STEP;
                 continue;
@@ -133,7 +156,10 @@ impl World {
         self.next.clear();
         self.next.resize(n, -1);
         let cell_of = |c: &Circle| {
-            (((c.x / cell).floor() as i32).clamp(0, cols - 1), ((c.y / cell).floor() as i32).clamp(0, rows - 1))
+            (
+                ((c.x / cell).floor() as i32).clamp(0, cols - 1),
+                ((c.y / cell).floor() as i32).clamp(0, rows - 1),
+            )
         };
         for (i, c) in circles.iter().enumerate() {
             let (cx, cy) = cell_of(c);
@@ -147,7 +173,7 @@ impl World {
             let r = c.radius;
             // walls
             let walls = [
-                (c.x - r, 1.0, 0.0),            // left: gap along +x ... normal points to wall (-x)
+                (c.x - r, 1.0, 0.0), // left: gap along +x ... normal points to wall (-x)
                 (w - r - c.x, -1.0, 0.0),
                 (c.y - r, 0.0, 1.0),
                 (h - r - c.y, 0.0, -1.0),
@@ -183,7 +209,11 @@ impl World {
                         continue;
                     }
                     let d = d2.sqrt();
-                    let (nx, ny) = if d > 1e-6 { (dx / d, dy / d) } else { (1.0, 0.0) };
+                    let (nx, ny) = if d > 1e-6 {
+                        (dx / d, dy / d)
+                    } else {
+                        (1.0, 0.0)
+                    };
                     self.push_contact(circles, i, ju, nx, ny, r + o.radius - d);
                 }
             }
@@ -192,7 +222,11 @@ impl World {
 
     fn push_contact(&mut self, circles: &[Circle], a: usize, b: usize, nx: f32, ny: f32, pen: f32) {
         let ca = &circles[a];
-        let (bvx, bvy) = if b == WALL { (0.0, 0.0) } else { (circles[b].vx, circles[b].vy) };
+        let (bvx, bvy) = if b == WALL {
+            (0.0, 0.0)
+        } else {
+            (circles[b].vx, circles[b].vy)
+        };
         let vn = (bvx - ca.vx) * nx + (bvy - ca.vy) * ny;
         let mut target = if pen > 0.0 {
             (BAUMGARTE * (pen - SLOP).max(0.0) / STEP).min(MAX_PUSH_SPEED)
@@ -200,11 +234,23 @@ impl World {
             pen / STEP // speculative: allow closing up to the gap
         };
         if vn < -BOUNCE_THRESHOLD && -vn * STEP >= -pen {
-            let e = if b == WALL { WALL_RESTITUTION } else { CIRCLE_RESTITUTION };
+            let e = if b == WALL {
+                WALL_RESTITUTION
+            } else {
+                CIRCLE_RESTITUTION
+            };
             target = target.max(-e * vn);
             self.events += 1;
         }
-        self.contacts.push(Contact { a, b, nx, ny, target, jn: 0.0, jt: 0.0 });
+        self.contacts.push(Contact {
+            a,
+            b,
+            nx,
+            ny,
+            target,
+            jn: 0.0,
+            jt: 0.0,
+        });
     }
 
     fn solve(&mut self, k: usize, circles: &mut [Circle]) {
@@ -215,7 +261,11 @@ impl World {
         let ima = self.inv_mass[a];
         let imb = if b == WALL { 0.0 } else { self.inv_mass[b] };
         let ra = circles[a].radius;
-        let iia = if ima > 0.0 { 2.0 * ima / (ra * ra) } else { 0.0 };
+        let iia = if ima > 0.0 {
+            2.0 * ima / (ra * ra)
+        } else {
+            0.0
+        };
         let (rb, iib) = if b == WALL || imb == 0.0 {
             (0.0, 0.0)
         } else {
@@ -240,7 +290,11 @@ impl World {
         apply(circles, a, b, nx, ny, dj, ima, imb);
 
         // friction (with spin)
-        let (bvx, bvy, bw) = if b == WALL { (bvx, bvy, bw) } else { (circles[b].vx, circles[b].vy, circles[b].angular_velocity) };
+        let (bvx, bvy, bw) = if b == WALL {
+            (bvx, bvy, bw)
+        } else {
+            (circles[b].vx, circles[b].vy, circles[b].angular_velocity)
+        };
         let vt = (bvx - circles[a].vx) * tx + (bvy - circles[a].vy) * ty
             - bw * rb
             - circles[a].angular_velocity * ra;
@@ -307,7 +361,10 @@ mod tests {
 
     #[test]
     fn head_on_collision_bounces_apart() {
-        let mut c = [Circle::new(40.0, 50.0, 10.0, 0), Circle::new(80.0, 50.0, 10.0, 0)];
+        let mut c = [
+            Circle::new(40.0, 50.0, 10.0, 0),
+            Circle::new(80.0, 50.0, 10.0, 0),
+        ];
         c[0].vx = 300.0;
         c[1].vx = -300.0;
         let mut world = World::default();
@@ -317,17 +374,25 @@ mod tests {
 
     #[test]
     fn fast_drag_pushes_instead_of_clipping() {
-        let mut c = [Circle::new(50.0, 100.0, 15.0, 0), Circle::new(150.0, 100.0, 15.0, 0)];
+        let mut c = [
+            Circle::new(50.0, 100.0, 15.0, 0),
+            Circle::new(150.0, 100.0, 15.0, 0),
+        ];
         let mut world = World::default();
         for _ in 0..30 {
             world.update(&mut c, Some((0, 400.0, 100.0)), 500.0, 200.0, 1.0 / 60.0);
-            assert!(c[0].x < c[1].x || (c[1].x - c[0].x).hypot(c[1].y - c[0].y) > 29.0, "clipped through");
+            assert!(
+                c[0].x < c[1].x || (c[1].x - c[0].x).hypot(c[1].y - c[0].y) > 29.0,
+                "clipped through"
+            );
         }
     }
 
     #[test]
     fn huge_frame_time_is_bounded() {
-        let mut c: Vec<Circle> = (0..50).map(|i| Circle::new(20.0 + i as f32 * 3.0, 50.0, 10.0, 0)).collect();
+        let mut c: Vec<Circle> = (0..50)
+            .map(|i| Circle::new(20.0 + i as f32 * 3.0, 50.0, 10.0, 0))
+            .collect();
         let t = std::time::Instant::now();
         World::default().update(&mut c, None, 300.0, 300.0, 30.0);
         assert!(t.elapsed().as_millis() < 500);

@@ -4,113 +4,300 @@
 //! Newphew
 
 mod audio;
+mod gpu;
+mod light;
 mod physics;
+#[cfg(test)]
+mod reference;
 mod render;
 
-use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Scale, ScaleMode, Window, WindowOptions};
+use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use sysinfo::System;
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{Window, WindowId};
 
 use audio::Smacks;
+use gpu::{FrameInput, Gpu, Overlay, OVERLAY_H, OVERLAY_W};
+use light::{Lighting, LIGHT_RADIUS, MAX_LIGHTS};
 use physics::{Circle, World};
-use render::{Scene, DEFAULT_SIZE};
+use render::{menu_layout, FpsMetadata, MenuView, Scene, DEFAULT_SIZE};
 
 const MAX_THROW_SPEED: f32 = 1600.0;
+/// Frame time while the window is unfocused (30 FPS).
+const UNFOCUSED_FRAME: Duration = Duration::from_millis(33);
 
-/// minifb reports `is_active` inverted on macOS.
-fn window_focused(window: &mut Window) -> bool {
-    window.is_active() != cfg!(target_os = "macos")
+/// Input collected from window events since the last frame.
+#[derive(Default)]
+struct Input {
+    pressed: Vec<KeyCode>,
+    mouse_down: bool,
+    /// The left button went down since the last frame.
+    click: bool,
+    shift: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuState {
+    Closed,
+    Main { selected: usize },
+    Controls,
+}
+
+struct App {
+    scene: Scene,
+    smacks: Option<Smacks>,
+    lighting: Lighting,
+    window: Option<Arc<Window>>,
+    gpu: Option<Gpu>,
+    fps_metadata: Option<FpsMetadata>,
+    scale_factor: f32,
+    ambient: f32,
+    size: (usize, usize),
+    focused: bool,
+    input: Input,
+    mouse_pos: Option<(f32, f32)>,
+
+    circles: Vec<Circle>,
+    world: World,
+    grabbed: Option<usize>,
+    grab_offset: (f32, f32),
+    previous_mouse: Option<(f32, f32)>,
+    show_fps: bool,
+    menu_state: MenuState,
+    last_frame: Instant,
+    overlay_pixels: Vec<u32>,
+    movement_history: VecDeque<(Instant, usize)>,
+    movements_last_second: usize,
 }
 
 fn main() {
-    let scene = Scene::new();
-    let mut smacks = Smacks::load();
+    let event_loop = EventLoop::new().expect("failed to create event loop");
+    event_loop.set_control_flow(ControlFlow::Poll);
+    let mut app = App {
+        scene: Scene::new(),
+        smacks: Smacks::load(),
+        lighting: Lighting::new(),
+        window: None,
+        gpu: None,
+        fps_metadata: None,
+        scale_factor: 1.0,
+        ambient: 1.0,
+        size: (DEFAULT_SIZE, DEFAULT_SIZE),
+        focused: true,
+        input: Input::default(),
+        mouse_pos: None,
+        circles: Vec::new(),
+        world: World::default(),
+        grabbed: None,
+        grab_offset: (0.0, 0.0),
+        previous_mouse: None,
+        show_fps: false,
+        menu_state: MenuState::Closed,
+        last_frame: Instant::now(),
+        overlay_pixels: Vec::new(),
+        movement_history: VecDeque::new(),
+        movements_last_second: 0,
+    };
+    event_loop.run_app(&mut app).expect("event loop failed");
+}
 
-    let (mut w, mut h) = (DEFAULT_SIZE, DEFAULT_SIZE);
-    let mut base_frame = scene.render(w, h);
-    let mut frame = base_frame.clone();
-
-    let mut window = Window::new(
-        "Newphew",
-        w,
-        h,
-        WindowOptions {
-            resize: true,
-            scale: Scale::X1,
-            scale_mode: ScaleMode::Stretch,
-            ..WindowOptions::default()
-        },
-    )
-    .expect("failed to create window");
-    window.set_target_fps(0);
-
-    let mut circles = Vec::new();
-    let mut world = World::default();
-    let mut applied_fps = usize::MAX;
-    let mut show_fps = false;
-    let mut previous_frame_start = Instant::now();
-    let mut frame_time: Duration;
-    let mut grabbed = None;
-    let mut grab_offset = (0.0, 0.0);
-    let mut previous_mouse = None;
-    let mut mouse_was_down = false;
-    while window.is_open() {
-        let target_fps = if window_focused(&mut window) { 0 } else { 30 };
-        if target_fps != applied_fps {
-            window.set_target_fps(target_fps);
-            applied_fps = target_fps;
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
         }
+        let window = Arc::new(
+            event_loop
+                .create_window(
+                    Window::default_attributes()
+                        .with_title("Newphew")
+                        .with_inner_size(LogicalSize::new(
+                            DEFAULT_SIZE as f64,
+                            DEFAULT_SIZE as f64,
+                        )),
+                )
+                .expect("failed to create window"),
+        );
+        self.scale_factor = window.scale_factor() as f32;
+        let size = window.inner_size();
+        self.size = (size.width as usize, size.height as usize);
+        let background = self.scene.render(self.size.0, self.size.1);
+        let gpu = Gpu::new(
+            window.clone(),
+            event_loop.owned_display_handle(),
+            &background,
+        )
+        .unwrap_or_else(|e| panic!("failed to start the GPU renderer: {e}"));
+        self.fps_metadata = Some(collect_fps_metadata(gpu.adapter_name()));
+        self.gpu = Some(gpu);
+        self.last_frame = Instant::now();
+        window.request_redraw();
+        self.window = Some(window);
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::RedrawRequested => self.redraw(),
+            WindowEvent::Focused(focused) => self.focused = focused,
+            WindowEvent::CursorMoved { position, .. } => {
+                self.mouse_pos = Some((position.x as f32, position.y as f32));
+            }
+            WindowEvent::CursorLeft { .. } => {
+                // keep tracking while dragging; the button grabs the pointer
+                if !self.input.mouse_down {
+                    self.mouse_pos = None;
+                }
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let down = state == ElementState::Pressed;
+                if down && !self.input.mouse_down {
+                    self.input.click = true;
+                }
+                self.input.mouse_down = down;
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.input.shift = modifiers.state().shift_key()
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == ElementState::Pressed && !event.repeat {
+                    if let PhysicalKey::Code(code) = event.physical_key {
+                        self.input.pressed.push(code);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(window) = &self.window else { return };
+        if self.focused {
+            event_loop.set_control_flow(ControlFlow::Poll);
+            window.request_redraw();
+        } else {
+            let now = Instant::now();
+            let mut next = self.last_frame + UNFOCUSED_FRAME;
+            if now >= next {
+                window.request_redraw();
+                next = now + UNFOCUSED_FRAME;
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+        }
+    }
+}
+
+impl App {
+    fn redraw(&mut self) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
         let frame_start = Instant::now();
-        frame_time = frame_start.duration_since(previous_frame_start);
-        previous_frame_start = frame_start;
+        let frame_time = frame_start.duration_since(self.last_frame);
+        self.last_frame = frame_start;
 
         // fix the scene layout whenever the window is resized
-        let (nw, nh) = window.get_size();
-        if nw > 0 && nh > 0 && (nw, nh) != (w, h) {
-            (w, h) = (nw, nh);
-            base_frame = scene.render(w, h);
-            frame.resize(base_frame.len(), 0);
+        let inner = window.inner_size();
+        let (nw, nh) = (inner.width as usize, inner.height as usize);
+        if nw == 0 || nh == 0 {
+            self.input.pressed.clear();
+            self.input.click = false;
+            return; // minimised
         }
+        if nw != nh {
+            let side = square_resize_side((nw, nh), self.size);
+            let _ = window.request_inner_size(PhysicalSize::new(side as u32, side as u32));
+            window.request_redraw();
+            return;
+        }
+        if (nw, nh) != self.size {
+            self.size = (nw, nh);
+            let background = self.scene.render(nw, nh);
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.resize(nw as u32, nh as u32, &background);
+            }
+        }
+        self.scale_factor = window.scale_factor() as f32;
+        let (w, h) = (
+            (nw as f32 / self.scale_factor).round() as usize,
+            (nh as f32 / self.scale_factor).round() as usize,
+        );
 
-        let mouse_pos = window.get_mouse_pos(MouseMode::Discard);
-        if window.is_key_pressed(Key::F, KeyRepeat::No) {
-            show_fps = !show_fps;
+        let mouse_pos = self
+            .mouse_pos
+            .map(|(x, y)| (x / self.scale_factor, y / self.scale_factor));
+        let pressed = std::mem::take(&mut self.input.pressed);
+        let click = std::mem::take(&mut self.input.click);
+        if self.handle_menu_input(&pressed, click, mouse_pos, w, h) {
+            self.draw_menu_frame(w, h);
+            return;
         }
-        let key = window.is_key_pressed(Key::Space, KeyRepeat::No)
-            || window.is_key_pressed(Key::Enter, KeyRepeat::No)
-            || window.is_key_pressed(Key::NumPadEnter, KeyRepeat::No);
-        let mouse_down = window.get_mouse_down(MouseButton::Left);
-        let click = mouse_down && !mouse_was_down;
-        mouse_was_down = mouse_down;
-        if window.is_key_pressed(Key::P, KeyRepeat::No) {
-            circles.clear();
-            grabbed = None;
-            previous_mouse = None;
+        let was_pressed = |key: KeyCode| pressed.contains(&key);
+        let mouse_down = self.input.mouse_down;
+        let shift = self.input.shift;
+
+        if was_pressed(KeyCode::KeyF) {
+            self.show_fps = !self.show_fps;
         }
-        let click_on_image =
-            click && mouse_pos.is_some_and(|(mx, my)| click_should_smack(&circles, mx, my, w, h));
+        let key = was_pressed(KeyCode::Space)
+            || was_pressed(KeyCode::Enter)
+            || was_pressed(KeyCode::NumpadEnter);
+        if was_pressed(KeyCode::KeyP) {
+            self.circles.clear();
+            self.grabbed = None;
+            self.previous_mouse = None;
+        }
+        let click_on_image = click
+            && mouse_pos.is_some_and(|(mx, my)| click_should_smack(&self.circles, mx, my, w, h));
         if key || click_on_image {
-            if let Some(s) = smacks.as_mut() {
+            if let Some(s) = self.smacks.as_mut() {
                 s.play_random();
             }
         }
 
-        if window.is_key_pressed(Key::C, KeyRepeat::No) {
-            let count = if window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift)
-            {
-                9
-            } else {
-                1
-            };
-            spawn_circles(&mut circles, mouse_pos, w as f32, h as f32, count);
+        if was_pressed(KeyCode::KeyC) {
+            let count = if shift { 9 } else { 1 };
+            spawn_circles(
+                &mut self.circles,
+                mouse_pos,
+                w as f32,
+                h as f32,
+                count,
+                false,
+            );
+        }
+        if was_pressed(KeyCode::KeyR) {
+            let alive = self.circles.iter().filter(|c| c.emissive).count();
+            let count = (if shift { 9 } else { 1 }).min(MAX_LIGHTS - alive);
+            if count > 0 {
+                spawn_circles(
+                    &mut self.circles,
+                    mouse_pos,
+                    w as f32,
+                    h as f32,
+                    count,
+                    true,
+                );
+            }
         }
 
         if click {
             if let Some((mx, my)) = mouse_pos {
-                grabbed = circle_at(&circles, mx, my);
-                if let Some(i) = grabbed {
-                    let circle = &circles[i];
-                    grab_offset = (circle.x - mx, circle.y - my);
-                    previous_mouse = Some((mx, my));
+                self.grabbed = circle_at(&self.circles, mx, my);
+                if let Some(i) = self.grabbed {
+                    let circle = &self.circles[i];
+                    self.grab_offset = (circle.x - mx, circle.y - my);
+                    self.previous_mouse = Some((mx, my));
                 }
             }
         }
@@ -119,54 +306,273 @@ fn main() {
         let mut drag: Option<(usize, f32, f32)> = None;
         let mut throw_velocity = (0.0, 0.0);
         if mouse_down {
-            if let (Some(i), Some((mx, my))) = (grabbed, mouse_pos) {
-                let target = (mx + grab_offset.0, my + grab_offset.1);
-                let velocity = previous_mouse.map_or((0.0, 0.0), |(px, py)| {
+            if let (Some(i), Some((mx, my))) = (self.grabbed, mouse_pos) {
+                let target = (mx + self.grab_offset.0, my + self.grab_offset.1);
+                let velocity = self.previous_mouse.map_or((0.0, 0.0), |(px, py)| {
                     (
                         ((mx - px) / dt.max(1.0 / 240.0)).clamp(-MAX_THROW_SPEED, MAX_THROW_SPEED),
                         ((my - py) / dt.max(1.0 / 240.0)).clamp(-MAX_THROW_SPEED, MAX_THROW_SPEED),
                     )
                 });
-                let r = circles[i].radius;
+                let r = self.circles[i].radius;
                 drag = Some((
                     i,
                     target.0.clamp(r, (w as f32 - r).max(r)),
                     target.1.clamp(r, (h as f32 - r).max(r)),
                 ));
                 throw_velocity = velocity;
-                previous_mouse = Some((mx, my));
+                self.previous_mouse = Some((mx, my));
             }
         } else {
-            grabbed = None;
-            previous_mouse = None;
+            self.grabbed = None;
+            self.previous_mouse = None;
         }
 
-        world.update(&mut circles, drag, w as f32, h as f32, dt);
+        let previous_positions: Vec<_> = self.circles.iter().map(|c| (c.x, c.y)).collect();
+        self.world
+            .update(&mut self.circles, drag, w as f32, h as f32, dt);
+        let moved = self
+            .circles
+            .iter()
+            .zip(previous_positions)
+            .filter(|(circle, (x, y))| circle.x != *x || circle.y != *y)
+            .count();
+        record_movements(
+            &mut self.movement_history,
+            &mut self.movements_last_second,
+            frame_start,
+            moved,
+        );
         // the held circle carries the mouse velocity so releasing throws it
         if let Some((i, _, _)) = drag {
-            circles[i].vx = throw_velocity.0;
-            circles[i].vy = throw_velocity.1;
+            self.circles[i].vx = throw_velocity.0;
+            self.circles[i].vy = throw_velocity.1;
         }
-        frame.copy_from_slice(&base_frame);
-        for circle in &circles {
-            draw_circle(&mut frame, w, h, circle);
+
+        let lights = self.circles.iter().filter(|c| c.emissive).count();
+        self.ambient = self.lighting.update(lights > 0, dt);
+
+        // FPS panel: drawn on the CPU into a small scratch image, composited on the GPU
+        let mut panel = None;
+        if self.show_fps {
+            if let Some(metadata) = self.fps_metadata.as_ref() {
+                let (sw, sh) = (w.min(OVERLAY_W), h.min(OVERLAY_H));
+                self.overlay_pixels.resize(sw * sh, 0);
+                let frame_time_ms = frame_time.as_secs_f64() * 1000.0;
+                let fps = 1.0 / frame_time.as_secs_f64().max(0.000_001);
+                panel = self
+                    .scene
+                    .draw_fps(
+                        &mut self.overlay_pixels,
+                        sw,
+                        sh,
+                        fps,
+                        frame_time_ms,
+                        self.circles.len() - lights,
+                        lights,
+                        self.movements_last_second,
+                        self.size,
+                        metadata,
+                    )
+                    .map(|rect| (sw, rect));
+            }
         }
-        if show_fps {
-            let frame_time_ms = frame_time.as_secs_f64() * 1000.0;
-            let fps = 1.0 / frame_time.as_secs_f64().max(0.000_001);
-            scene.draw_fps(
-                &mut frame,
-                w,
-                h,
-                fps,
-                frame_time_ms,
-                circles.len(),
-                world.events,
-            );
+        let overlay = panel.map(|(stride, rect)| Overlay {
+            pixels: &self.overlay_pixels,
+            stride,
+            rect,
+        });
+
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.render(&FrameInput {
+                circles: &self.circles,
+                ambient: self.ambient,
+                overlay,
+                scale_factor: self.scale_factor,
+            });
         }
-        window
-            .update_with_buffer(&frame, w, h)
-            .expect("failed to present frame");
+    }
+
+    fn handle_menu_input(
+        &mut self,
+        pressed: &[KeyCode],
+        click: bool,
+        mouse_pos: Option<(f32, f32)>,
+        w: usize,
+        h: usize,
+    ) -> bool {
+        let escape = pressed.contains(&KeyCode::Escape);
+        let was_open = self.menu_state != MenuState::Closed;
+        if !was_open && !escape {
+            return false;
+        }
+
+        if escape {
+            self.menu_state = match self.menu_state {
+                MenuState::Closed => MenuState::Main { selected: 0 },
+                MenuState::Main { .. } => MenuState::Closed,
+                MenuState::Controls => MenuState::Main { selected: 1 },
+            };
+        }
+
+        if let MenuState::Main { mut selected } = self.menu_state {
+            let layout = menu_layout(w.min(OVERLAY_W), h.min(OVERLAY_H), MenuView::Main);
+            if pressed.contains(&KeyCode::ArrowUp) {
+                selected = (selected + layout.buttons.len() - 1) % layout.buttons.len();
+            }
+            if pressed.contains(&KeyCode::ArrowDown) {
+                selected = (selected + 1) % layout.buttons.len();
+            }
+            if let Some((x, y)) = mouse_pos {
+                if let Some(index) = layout
+                    .buttons
+                    .iter()
+                    .position(|&rect| point_in_rect(x, y, rect))
+                {
+                    selected = index;
+                }
+            }
+            let clicked = click.then(|| {
+                mouse_pos.and_then(|(x, y)| {
+                    layout
+                        .buttons
+                        .iter()
+                        .position(|&rect| point_in_rect(x, y, rect))
+                })
+            });
+            let activate = clicked.flatten().or_else(|| {
+                (pressed.contains(&KeyCode::Enter) || pressed.contains(&KeyCode::NumpadEnter))
+                    .then_some(selected)
+            });
+            self.menu_state = match activate {
+                Some(0) => MenuState::Closed,
+                Some(1) => MenuState::Controls,
+                _ => MenuState::Main { selected },
+            };
+        } else if self.menu_state == MenuState::Controls {
+            let layout = menu_layout(w.min(OVERLAY_W), h.min(OVERLAY_H), MenuView::Controls);
+            let clicked_back =
+                click && mouse_pos.is_some_and(|(x, y)| point_in_rect(x, y, layout.buttons[0]));
+            if clicked_back
+                || pressed.contains(&KeyCode::Enter)
+                || pressed.contains(&KeyCode::NumpadEnter)
+            {
+                self.menu_state = MenuState::Main { selected: 1 };
+            }
+        }
+
+        self.grabbed = None;
+        self.previous_mouse = None;
+        true
+    }
+
+    fn draw_menu_frame(&mut self, w: usize, h: usize) {
+        let overlay_spec = match self.menu_state {
+            MenuState::Closed => None,
+            MenuState::Main { selected } => Some((MenuView::Main, selected)),
+            MenuState::Controls => Some((MenuView::Controls, 0)),
+        };
+        let overlay = overlay_spec.map(|(view, selected)| {
+            let (sw, sh) = (w.min(OVERLAY_W), h.min(OVERLAY_H));
+            self.overlay_pixels.resize(sw * sh, 0);
+            self.overlay_pixels.fill(0);
+            let layout = self
+                .scene
+                .draw_menu(&mut self.overlay_pixels, sw, sh, view, selected);
+            Overlay {
+                pixels: &self.overlay_pixels,
+                stride: sw,
+                rect: layout.panel,
+            }
+        });
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.render(&FrameInput {
+                circles: &self.circles,
+                ambient: self.ambient,
+                overlay,
+                scale_factor: self.scale_factor,
+            });
+        }
+    }
+}
+
+fn collect_fps_metadata(gpu_name: &str) -> FpsMetadata {
+    let mut system = System::new();
+    system.refresh_memory();
+
+    let os_name = normalize_os_name(
+        System::name().unwrap_or_else(|| match std::env::consts::OS {
+            "macos" => "macOS".to_owned(),
+            "windows" => "Windows".to_owned(),
+            other => other.to_owned(),
+        }),
+    );
+    let operating_system = match System::os_version().filter(|version| !version.is_empty()) {
+        Some(version) => format!("{os_name} {version}"),
+        None => os_name,
+    };
+    let architecture = match std::env::consts::ARCH {
+        "aarch64" => "ARM64",
+        "x86_64" => "x86_64",
+        "x86" => "x86",
+        "arm" => "ARM",
+        other => other,
+    };
+    let total_memory = system.total_memory();
+    let total_memory_gb = (total_memory > 0)
+        .then(|| total_memory.saturating_add(512 * 1024 * 1024) / (1024 * 1024 * 1024));
+
+    FpsMetadata {
+        operating_system: format!("{operating_system} {architecture}"),
+        gpu: if gpu_name.is_empty() {
+            "Unknown GPU".to_owned()
+        } else {
+            gpu_name.to_owned()
+        },
+        total_memory_gb,
+    }
+}
+
+fn normalize_os_name(os_name: String) -> String {
+    if os_name == "Darwin" {
+        "macOS/Darwin".to_owned()
+    } else {
+        os_name
+    }
+}
+
+fn point_in_rect(x: f32, y: f32, rect: (usize, usize, usize, usize)) -> bool {
+    x >= rect.0 as f32
+        && y >= rect.1 as f32
+        && x < rect.0.saturating_add(rect.2) as f32
+        && y < rect.1.saturating_add(rect.3) as f32
+}
+
+fn square_resize_side(current: (usize, usize), previous: (usize, usize)) -> usize {
+    if current.0.abs_diff(previous.0) >= current.1.abs_diff(previous.1) {
+        current.0
+    } else {
+        current.1
+    }
+}
+
+fn record_movements(
+    history: &mut VecDeque<(Instant, usize)>,
+    total: &mut usize,
+    now: Instant,
+    count: usize,
+) {
+    if count > 0 {
+        history.push_back((now, count));
+        *total = total.saturating_add(count);
+    }
+    while history
+        .front()
+        .is_some_and(|(at, _)| now.duration_since(*at) > Duration::from_secs(1))
+    {
+        if let Some((_, expired_count)) = history.pop_front() {
+            *total = total.saturating_sub(expired_count);
+        }
     }
 }
 
@@ -174,7 +580,8 @@ fn circle_at(circles: &[Circle], x: f32, y: f32) -> Option<usize> {
     circles.iter().enumerate().rev().find_map(|(i, circle)| {
         let dx = x - circle.x;
         let dy = y - circle.y;
-        let hit_radius = circle.radius + 0.5;
+        // tiny lights get a more forgiving grab area
+        let hit_radius = circle.radius + 0.5 + if circle.emissive { 6.0 } else { 0.0 };
         (dx * dx + dy * dy <= hit_radius * hit_radius).then_some(i)
     })
 }
@@ -219,6 +626,7 @@ fn spawn_circles(
     w: f32,
     h: f32,
     count: usize,
+    lights: bool,
 ) {
     let anchor_y = mouse_pos
         .and_then(|(x, y)| circle_at(circles, x, y).map(|i| circles[i].y))
@@ -228,7 +636,11 @@ fn spawn_circles(
     let mut previous = None;
 
     for _ in 0..count {
-        let radius = fastrand::f32() * 14.0 + 18.0;
+        let radius = if lights {
+            LIGHT_RADIUS
+        } else {
+            fastrand::f32() * 14.0 + 18.0
+        };
         let (x, y) = previous.map_or_else(
             || spawn_position(mouse_pos, circles, w, h, radius),
             |(previous_x, previous_y, previous_radius): (f32, f32, f32)| {
@@ -239,100 +651,91 @@ fn spawn_circles(
                 )
             },
         );
-        let color = ((fastrand::u8(64..=255) as u32) << 16)
-            | ((fastrand::u8(64..=255) as u32) << 8)
-            | fastrand::u8(64..=255) as u32;
-        circles.push(Circle::new(x, y, radius, color));
+        circles.push(if lights {
+            Circle::light(x, y, light::random_light_color())
+        } else {
+            let color = ((fastrand::u8(64..=255) as u32) << 16)
+                | ((fastrand::u8(64..=255) as u32) << 8)
+                | fastrand::u8(64..=255) as u32;
+            Circle::new(x, y, radius, color)
+        });
         previous = Some((x, y, radius));
     }
-}
-
-fn draw_circle(frame: &mut [u32], w: usize, h: usize, circle: &Circle) {
-    if w == 0 || h == 0 {
-        return;
-    }
-    let radius = circle.radius;
-    let outer_radius = radius + 0.5;
-    let inner_radius = (radius - 0.5).max(0.0);
-    let y0 = ((circle.y - outer_radius - 0.5).ceil() as isize).max(0);
-    let y1 = ((circle.y + outer_radius - 0.5).floor() as isize).min(h as isize - 1);
-    if y0 > y1 {
-        return;
-    }
-
-    for y in y0..=y1 {
-        let dy = y as f32 + 0.5 - circle.y;
-        if dy.abs() > outer_radius {
-            continue;
-        }
-        let outer_half_width = (outer_radius * outer_radius - dy * dy).sqrt();
-        let outer_left = ((circle.x - outer_half_width - 0.5).ceil() as isize).max(0);
-        let outer_right =
-            ((circle.x + outer_half_width - 0.5).floor() as isize).min(w as isize - 1);
-        if outer_left > outer_right {
-            continue;
-        }
-
-        let row_start = y as usize * w;
-        if dy.abs() <= inner_radius {
-            let inner_half_width = (inner_radius * inner_radius - dy * dy).sqrt();
-            let inner_left = ((circle.x - inner_half_width - 0.5).ceil() as isize).max(outer_left);
-            let inner_right =
-                ((circle.x + inner_half_width - 0.5).floor() as isize).min(outer_right);
-            if inner_left <= inner_right {
-                frame[row_start + inner_left as usize..=row_start + inner_right as usize]
-                    .fill(circle.color);
-                draw_circle_edge(frame, w, circle, y, outer_left, inner_left - 1);
-                draw_circle_edge(frame, w, circle, y, inner_right + 1, outer_right);
-                continue;
-            }
-        }
-        draw_circle_edge(frame, w, circle, y, outer_left, outer_right);
-    }
-}
-
-fn draw_circle_edge(frame: &mut [u32], w: usize, circle: &Circle, y: isize, x0: isize, x1: isize) {
-    for x in x0..=x1 {
-        let dx = x as f32 + 0.5 - circle.x;
-        let dy = y as f32 + 0.5 - circle.y;
-        let distance = (dx * dx + dy * dy).sqrt();
-        let coverage = (circle.radius + 0.5 - distance).clamp(0.0, 1.0);
-        if coverage > 0.0 {
-            let pixel = &mut frame[y as usize * w + x as usize];
-            *pixel = blend_pixel(*pixel, circle.color, coverage);
-        }
-    }
-}
-
-fn blend_pixel(background: u32, foreground: u32, coverage: f32) -> u32 {
-    let blend_channel = |shift| {
-        let background = ((background >> shift) & 0xFFu32) as f32;
-        let foreground = ((foreground >> shift) & 0xFFu32) as f32;
-        (background + (foreground - background) * coverage).round() as u32
-    };
-    (blend_channel(16) << 16) | (blend_channel(8) << 8) | blend_channel(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn test_app() -> App {
+        App {
+            scene: Scene::new(),
+            smacks: None,
+            lighting: Lighting::new(),
+            window: None,
+            gpu: None,
+            fps_metadata: None,
+            scale_factor: 1.0,
+            ambient: 1.0,
+            size: (720, 720),
+            focused: true,
+            input: Input::default(),
+            mouse_pos: None,
+            circles: Vec::new(),
+            world: World::default(),
+            grabbed: None,
+            grab_offset: (0.0, 0.0),
+            previous_mouse: None,
+            show_fps: false,
+            menu_state: MenuState::Closed,
+            last_frame: Instant::now(),
+            overlay_pixels: Vec::new(),
+            movement_history: VecDeque::new(),
+            movements_last_second: 0,
+        }
+    }
+
     #[test]
-    fn drawing_a_circle_paints_pixels() {
-        let mut frame = vec![0; 25];
-        let circle = Circle {
-            x: 2.5,
-            y: 2.5,
-            vx: 0.0,
-            vy: 0.0,
-            angular_velocity: 0.0,
-            radius: 1.0,
-            color: 0x123456,
-        };
-        draw_circle(&mut frame, 5, 5, &circle);
-        assert_eq!(frame[2 * 5 + 2], 0x123456);
-        assert_eq!(frame[2 * 5 + 3], 0x091A2B);
-        assert_eq!(frame[0], 0);
+    fn darwin_is_labeled_as_macos() {
+        assert_eq!(normalize_os_name("Darwin".to_owned()), "macOS/Darwin");
+        assert_eq!(normalize_os_name("Linux".to_owned()), "Linux");
+    }
+
+    #[test]
+    fn escape_menu_opens_controls_and_returns_to_the_app() {
+        let mut app = test_app();
+        assert!(app.handle_menu_input(&[KeyCode::Escape], false, None, 720, 720));
+        assert_eq!(app.menu_state, MenuState::Main { selected: 0 });
+
+        assert!(app.handle_menu_input(&[KeyCode::ArrowDown], false, None, 720, 720));
+        assert_eq!(app.menu_state, MenuState::Main { selected: 1 });
+        assert!(app.handle_menu_input(&[KeyCode::Enter], false, None, 720, 720));
+        assert_eq!(app.menu_state, MenuState::Controls);
+
+        assert!(app.handle_menu_input(&[KeyCode::Escape], false, None, 720, 720));
+        assert_eq!(app.menu_state, MenuState::Main { selected: 1 });
+        assert!(app.handle_menu_input(&[KeyCode::Escape], false, None, 720, 720));
+        assert_eq!(app.menu_state, MenuState::Closed);
+    }
+
+    #[test]
+    fn window_resize_keeps_the_axis_the_user_changed() {
+        assert_eq!(square_resize_side((800, 720), (720, 720)), 800);
+        assert_eq!(square_resize_side((720, 800), (720, 720)), 800);
+        assert_eq!(square_resize_side((680, 720), (720, 720)), 680);
+    }
+
+    #[test]
+    fn movement_count_expires_samples_older_than_one_second() {
+        let now = Instant::now();
+        let mut history = VecDeque::new();
+        let mut count = 0;
+        record_movements(&mut history, &mut count, now - Duration::from_secs(2), 3);
+        record_movements(&mut history, &mut count, now, 2);
+        assert_eq!(count, 2);
+
+        record_movements(&mut history, &mut count, now + Duration::from_secs(2), 1);
+        assert_eq!(count, 1);
     }
 
     #[test]
@@ -354,7 +757,7 @@ mod tests {
     #[test]
     fn spawning_nine_circles_places_them_without_initial_overlap() {
         let mut circles = Vec::new();
-        spawn_circles(&mut circles, Some((250.0, 30.0)), 500.0, 800.0, 9);
+        spawn_circles(&mut circles, Some((250.0, 30.0)), 500.0, 800.0, 9, false);
 
         assert_eq!(circles.len(), 9);
         for i in 0..circles.len() {
@@ -368,6 +771,16 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn spawning_lights_makes_tiny_emissive_circles() {
+        let mut circles = Vec::new();
+        spawn_circles(&mut circles, Some((250.0, 30.0)), 500.0, 800.0, 9, true);
+        assert_eq!(circles.len(), 9);
+        assert!(circles
+            .iter()
+            .all(|c| c.emissive && c.radius == LIGHT_RADIUS));
     }
 
     #[test]

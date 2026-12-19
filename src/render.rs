@@ -4,9 +4,71 @@ use image::RgbImage;
 
 pub const DEFAULT_SIZE: usize = 720;
 
+pub struct FpsMetadata {
+    pub operating_system: String,
+    pub gpu: String,
+    pub total_memory_gb: Option<u64>,
+}
+
+pub type MenuRect = (usize, usize, usize, usize);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MenuView {
+    Main,
+    Controls,
+}
+
+pub struct MenuLayout {
+    pub panel: MenuRect,
+    pub buttons: Vec<MenuRect>,
+}
+
 const BG: [u8; 3] = [0x8f, 0xd1, 0x6a];
 const INK: [u8; 3] = [0x1f, 0x4d, 0x0f];
 const WHITE: [u8; 3] = [0xff, 0xff, 0xff];
+const MENU_BUTTON: [u8; 3] = [0x3b, 0x72, 0x2a];
+const MENU_SELECTED: [u8; 3] = [0x8f, 0xd1, 0x6a];
+const MENU_CONTROLS: [&str; 9] = [
+    "Space / Enter / click - smack",
+    "C - add a circle",
+    "Shift + C - add nine circles",
+    "R - add a light",
+    "Shift + R - add nine lights",
+    "Drag a circle - pick up and throw",
+    "F - toggle performance info",
+    "P - clear circles and lights",
+    "Escape - open menu / go back",
+];
+
+pub fn menu_layout(w: usize, h: usize, view: MenuView) -> MenuLayout {
+    let panel_width = 520.min(w);
+    let panel_height = match view {
+        MenuView::Main => 196.min(h),
+        MenuView::Controls => 360.min(h),
+    };
+    let panel = (
+        (w - panel_width) / 2,
+        (h - panel_height) / 2,
+        panel_width,
+        panel_height,
+    );
+    let x = panel.0 + 24;
+    let button_width = panel.2.saturating_sub(48);
+    let button_height = 42;
+    let buttons = match view {
+        MenuView::Main => vec![
+            (x, panel.1 + 64, button_width, button_height),
+            (x, panel.1 + 114, button_width, button_height),
+        ],
+        MenuView::Controls => vec![(
+            x,
+            panel.1 + 60 + MENU_CONTROLS.len() * 24 + 8,
+            button_width,
+            button_height,
+        )],
+    };
+    MenuLayout { panel, buttons }
+}
 
 const TITLE: &str = "Newphew";
 const TITLE_SIZE: f32 = 0.14; // of the box side
@@ -57,65 +119,259 @@ impl Scene {
         fb
     }
 
-    pub fn draw_fps(&self, fb: &mut [u32], w: usize, h: usize, fps: f64, frame_time_ms: f64, circles: usize, events: usize) {
+    pub fn draw_fps(
+        &self,
+        fb: &mut [u32],
+        w: usize,
+        h: usize,
+        fps: f64,
+        frame_time_ms: f64,
+        circles: usize,
+        lights: usize,
+        movements: usize,
+        render_size: (usize, usize),
+        metadata: &FpsMetadata,
+    ) -> Option<(usize, usize, usize, usize)> {
         if w == 0 || h == 0 {
-            return;
+            return None;
         }
 
-        let text = format!("{fps:.1} FPS | {frame_time_ms:.1} ms | {circles} circles | {events} events");
-        let font_size = 16.0;
+        let lines = [
+            format!("{fps:.1} FPS | {frame_time_ms:.1} ms"),
+            format!("{circles} circles | {lights} lights | {movements} movements/sec"),
+            metadata.operating_system.clone(),
+            metadata.gpu.clone(),
+            metadata.total_memory_gb.map_or_else(
+                || "Memory unavailable".to_owned(),
+                |memory| format!("Mem: {memory} GB"),
+            ),
+            format!("Render: {}x{}", render_size.0, render_size.1),
+        ];
+        let font_size = 14.0;
         let Some(line_metrics) = self.font.horizontal_line_metrics(font_size) else {
-            return;
+            return None;
         };
-        let chars: Vec<char> = text.chars().collect();
-        let mut pens = Vec::with_capacity(chars.len());
-        let mut text_width = 0.0;
-        for (i, &character) in chars.iter().enumerate() {
-            pens.push(text_width);
-            text_width += self.font.metrics(character, font_size).advance_width;
-            if let Some(&next) = chars.get(i + 1) {
-                text_width += self
-                    .font
-                    .horizontal_kern(character, next, font_size)
-                    .unwrap_or(0.0);
+        let mut line_data = Vec::with_capacity(lines.len());
+        let mut text_width = 0.0_f32;
+        for line in lines {
+            let chars: Vec<char> = line.chars().collect();
+            let mut pens = Vec::with_capacity(chars.len());
+            let mut width = 0.0;
+            for (i, &character) in chars.iter().enumerate() {
+                pens.push(width);
+                width += self.font.metrics(character, font_size).advance_width;
+                if let Some(&next) = chars.get(i + 1) {
+                    width += self
+                        .font
+                        .horizontal_kern(character, next, font_size)
+                        .unwrap_or(0.0);
+                }
             }
+            text_width = text_width.max(width);
+            line_data.push((chars, pens));
         }
 
         let (left, top, padding) = (8usize.min(w), 8usize.min(h), 6usize);
         let panel_width = (text_width.ceil() as usize + padding * 2).min(w - left);
-        let panel_height = (line_metrics.new_line_size.ceil() as usize + padding * 2).min(h - top);
+        let line_height = line_metrics.new_line_size.ceil() as usize;
+        let panel_height = (line_height * line_data.len() + padding * 2).min(h - top);
         for y in top..top + panel_height {
             for x in left..left + panel_width {
                 fb[y * w + x] = pack(INK);
             }
         }
 
-        let baseline = top as f32 + padding as f32 + line_metrics.ascent;
+        for (line_index, (chars, pens)) in line_data.iter().enumerate() {
+            let baseline = top as f32
+                + padding as f32
+                + line_index as f32 * line_metrics.new_line_size
+                + line_metrics.ascent;
+            for (&character, &pen) in chars.iter().zip(pens) {
+                let (metrics, bitmap) = self.font.rasterize(character, font_size);
+                if metrics.width == 0 || metrics.height == 0 {
+                    continue;
+                }
+                let gx =
+                    (left as f32 + padding as f32 + pen).round() as isize + metrics.xmin as isize;
+                let gy =
+                    baseline.round() as isize - metrics.ymin as isize - metrics.height as isize;
+                for row in 0..metrics.height {
+                    let y = gy + row as isize;
+                    if y < top as isize || y >= (top + panel_height) as isize {
+                        continue;
+                    }
+                    for col in 0..metrics.width {
+                        let x = gx + col as isize;
+                        if x < left as isize || x >= (left + panel_width) as isize {
+                            continue;
+                        }
+                        let alpha = bitmap[row * metrics.width + col] as f32 / 255.0;
+                        if alpha == 0.0 {
+                            continue;
+                        }
+                        let pixel = &mut fb[y as usize * w + x as usize];
+                        let mut color = unpack(*pixel);
+                        blend(&mut color, WHITE, alpha);
+                        *pixel = pack_f(color);
+                    }
+                }
+            }
+        }
+        Some((left, top, panel_width, panel_height))
+    }
+
+    pub fn draw_menu(
+        &self,
+        fb: &mut [u32],
+        w: usize,
+        h: usize,
+        view: MenuView,
+        selected: usize,
+    ) -> MenuLayout {
+        let layout = menu_layout(w, h, view);
+        fill_rect(fb, w, h, layout.panel, pack(INK));
+        fill_rect(
+            fb,
+            w,
+            h,
+            (layout.panel.0, layout.panel.1, layout.panel.2, 2),
+            pack(MENU_SELECTED),
+        );
+
+        match view {
+            MenuView::Main => {
+                self.draw_text(
+                    fb,
+                    w,
+                    h,
+                    "Paused",
+                    24.0,
+                    layout.panel.0 as f32 + layout.panel.2 as f32 / 2.0,
+                    layout.panel.1 as f32 + 18.0,
+                    WHITE,
+                    true,
+                );
+                for (index, label) in ["Back to newphew app", "View controls"].iter().enumerate() {
+                    self.draw_menu_button(
+                        fb,
+                        w,
+                        h,
+                        layout.buttons[index],
+                        label,
+                        index == selected,
+                    );
+                }
+            }
+            MenuView::Controls => {
+                self.draw_text(
+                    fb,
+                    w,
+                    h,
+                    "Controls",
+                    24.0,
+                    layout.panel.0 as f32 + layout.panel.2 as f32 / 2.0,
+                    layout.panel.1 as f32 + 18.0,
+                    WHITE,
+                    true,
+                );
+                for (index, label) in MENU_CONTROLS.iter().enumerate() {
+                    self.draw_text(
+                        fb,
+                        w,
+                        h,
+                        label,
+                        14.0,
+                        layout.panel.0 as f32 + 24.0,
+                        layout.panel.1 as f32 + 60.0 + index as f32 * 24.0,
+                        WHITE,
+                        false,
+                    );
+                }
+                self.draw_menu_button(fb, w, h, layout.buttons[0], "Back to menu", selected == 0);
+            }
+        }
+        layout
+    }
+
+    fn draw_menu_button(
+        &self,
+        fb: &mut [u32],
+        w: usize,
+        h: usize,
+        rect: MenuRect,
+        label: &str,
+        selected: bool,
+    ) {
+        let background = if selected { MENU_SELECTED } else { MENU_BUTTON };
+        fill_rect(fb, w, h, rect, pack(background));
+        self.draw_text(
+            fb,
+            w,
+            h,
+            label,
+            18.0,
+            rect.0 as f32 + rect.2 as f32 / 2.0,
+            rect.1 as f32 + 9.0,
+            if selected { INK } else { WHITE },
+            true,
+        );
+    }
+
+    fn draw_text(
+        &self,
+        fb: &mut [u32],
+        w: usize,
+        h: usize,
+        text: &str,
+        font_size: f32,
+        x: f32,
+        y: f32,
+        color: [u8; 3],
+        centered: bool,
+    ) {
+        let Some(line_metrics) = self.font.horizontal_line_metrics(font_size) else {
+            return;
+        };
+        let chars: Vec<char> = text.chars().collect();
+        let mut pens = Vec::with_capacity(chars.len());
+        let mut text_width = 0.0;
+        for (index, &character) in chars.iter().enumerate() {
+            pens.push(text_width);
+            text_width += self.font.metrics(character, font_size).advance_width;
+            if let Some(&next) = chars.get(index + 1) {
+                text_width += self
+                    .font
+                    .horizontal_kern(character, next, font_size)
+                    .unwrap_or(0.0);
+            }
+        }
+        let left = if centered { x - text_width / 2.0 } else { x };
+        let baseline = y + line_metrics.ascent;
         for (&character, &pen) in chars.iter().zip(&pens) {
             let (metrics, bitmap) = self.font.rasterize(character, font_size);
             if metrics.width == 0 || metrics.height == 0 {
                 continue;
             }
-            let gx = (left as f32 + padding as f32 + pen).round() as isize + metrics.xmin as isize;
+            let gx = (left + pen).round() as isize + metrics.xmin as isize;
             let gy = baseline.round() as isize - metrics.ymin as isize - metrics.height as isize;
             for row in 0..metrics.height {
-                let y = gy + row as isize;
-                if y < top as isize || y >= (top + panel_height) as isize {
+                let py = gy + row as isize;
+                if py < 0 || py >= h as isize {
                     continue;
                 }
                 for col in 0..metrics.width {
-                    let x = gx + col as isize;
-                    if x < left as isize || x >= (left + panel_width) as isize {
+                    let px = gx + col as isize;
+                    if px < 0 || px >= w as isize {
                         continue;
                     }
                     let alpha = bitmap[row * metrics.width + col] as f32 / 255.0;
                     if alpha == 0.0 {
                         continue;
                     }
-                    let pixel = &mut fb[y as usize * w + x as usize];
-                    let mut color = unpack(*pixel);
-                    blend(&mut color, WHITE, alpha);
-                    *pixel = pack_f(color);
+                    let pixel = &mut fb[py as usize * w + px as usize];
+                    let mut destination = unpack(*pixel);
+                    blend(&mut destination, color, alpha);
+                    *pixel = pack_f(destination);
                 }
             }
         }
@@ -274,6 +530,16 @@ fn pack_f(c: [f32; 3]) -> u32 {
     pack([c[0].round() as u8, c[1].round() as u8, c[2].round() as u8])
 }
 
+fn fill_rect(fb: &mut [u32], stride: usize, height: usize, rect: MenuRect, color: u32) {
+    let x0 = rect.0.min(stride);
+    let y0 = rect.1.min(height);
+    let x1 = rect.0.saturating_add(rect.2).min(stride);
+    let y1 = rect.1.saturating_add(rect.3).min(height);
+    for y in y0..y1 {
+        fb[y * stride + x0..y * stride + x1].fill(color);
+    }
+}
+
 #[inline]
 fn unpack(p: u32) -> [f32; 3] {
     [
@@ -320,10 +586,31 @@ mod tests {
     #[test]
     fn fps_overlay_draws_a_panel_and_text() {
         let scene = Scene::new();
-        let (w, h) = (240usize, 80usize);
+        let (w, h) = (240usize, 160usize);
         let mut fb = vec![0; w * h];
-        scene.draw_fps(&mut fb, w, h, 29.9, 33.4, 12, 3);
+        let metadata = FpsMetadata {
+            operating_system: "macOS 27.3 ARM64".to_owned(),
+            gpu: "Apple M4".to_owned(),
+            total_memory_gb: Some(32),
+        };
+        scene.draw_fps(&mut fb, w, h, 29.9, 33.4, 12, 2, 24, (720, 720), &metadata);
         assert_eq!(fb[8 * w + 8], pack(INK));
+        assert_eq!(fb[100 * w + 8], pack(INK));
         assert!(fb.iter().any(|&pixel| pixel == pack(WHITE)));
+    }
+
+    #[test]
+    fn pause_menu_is_centered_and_controls_fit() {
+        let scene = Scene::new();
+        let (w, h) = (720usize, 720usize);
+        let mut fb = vec![0; w * h];
+        let main = scene.draw_menu(&mut fb, w, h, MenuView::Main, 0);
+        assert_eq!(main.panel, (100, 262, 520, 196));
+        assert_eq!(main.buttons.len(), 2);
+
+        let controls = scene.draw_menu(&mut fb, w, h, MenuView::Controls, 0);
+        assert_eq!(controls.panel, (100, 180, 520, 360));
+        assert_eq!(controls.buttons.len(), 1);
+        assert!(fb.contains(&pack(WHITE)));
     }
 }

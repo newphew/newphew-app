@@ -30,6 +30,9 @@
   </dict>
   <!-- An (empty) launch screen makes iOS give the app the full screen instead of a letterboxed one. -->
   <key>UILaunchScreen</key><dict/>
+  <!-- lets you read Documents/newphew-crash.log in the Files app after a crash -->
+  <key>UIFileSharingEnabled</key><true/>
+  <key>LSSupportsOpeningDocumentsInPlace</key><true/>
   <key>UIRequiresFullScreen</key><true/>
   <key>UIStatusBarHidden</key><true/>
   <key>UIViewControllerBasedStatusBarAppearance</key><true/>

@@ -232,6 +232,8 @@ struct App {
 /// Desktop / iOS entry point, called from `main.rs`.
 #[cfg(not(target_os = "android"))]
 pub fn run() {
+    #[cfg(target_os = "ios")]
+    install_panic_log();
     let event_loop = EventLoop::new().expect("failed to create event loop");
     run_app(event_loop);
 }
@@ -264,7 +266,12 @@ fn run_app(event_loop: EventLoop<()>) {
     let render_scale = load_render_scale();
     let mut app = App {
         scene: Scene::new(),
-        smacks: Smacks::load(),
+        // iOS: the audio engine is started in `resumed`, once UIKit is up
+        smacks: if cfg!(target_os = "ios") {
+            None
+        } else {
+            Smacks::load()
+        },
         lighting: Lighting::new(),
         window: None,
         gpu: None,
@@ -308,11 +315,15 @@ impl ApplicationHandler for App {
         }
         let attributes = Window::default_attributes()
             .with_title("Newphew")
-            .with_window_icon(Some(window_icon()))
-            .with_inner_size(LogicalSize::new(
-                DEFAULT_SIZE as f64,
-                DEFAULT_SIZE as f64,
-            ));
+            .with_window_icon(Some(window_icon()));
+        // iOS windows are full-screen. Requesting the desktop design size (720 logical
+        // points) makes winit create a 720pt view, which is 2160px on a 3x iPhone and
+        // larger than the device's actual display area. Let UIKit size the iOS view.
+        #[cfg(not(target_os = "ios"))]
+        let attributes = attributes.with_inner_size(LogicalSize::new(
+            DEFAULT_SIZE as f64,
+            DEFAULT_SIZE as f64,
+        ));
         #[cfg(target_os = "ios")]
         let attributes = {
             use winit::platform::ios::{ScreenEdge, WindowAttributesExtIOS};
@@ -328,13 +339,20 @@ impl ApplicationHandler for App {
                 .expect("failed to create window"),
         );
         self.scale_factor = window.scale_factor() as f32;
-        let inner = window.inner_size();
+        let inner = gpu::window_pixels(&window);
         self.window_size = (inner.width as usize, inner.height as usize);
         let layout = scene_layout(self.window_size, self.controls_visible);
         self.size = (layout.side, layout.side);
         self.scene_origin = layout.origin;
         self.render_size = self.render_scale.dimensions(self.size);
         let background = self.scene.render(self.render_size.0, self.render_size.1);
+        #[cfg(target_os = "ios")]
+        if self.smacks.is_none() {
+            self.smacks = Smacks::load();
+        }
+        if startup_begin() {
+            gpu::disable_hdr();
+        }
         let gpu = Gpu::new(
             window.clone(),
             event_loop.owned_display_handle(),
@@ -497,7 +515,7 @@ impl App {
         self.last_frame = frame_start;
 
         // fix the scene layout whenever the window is resized
-        let inner = window.inner_size();
+        let inner = gpu::window_pixels(&window);
         let (nw, nh) = (inner.width as usize, inner.height as usize);
         if nw == 0 || nh == 0 {
             self.input.pressed.clear();
@@ -749,6 +767,7 @@ impl App {
                 overlay,
                 scale_factor: self.scale_factor * self.render_scale.factor(),
             });
+            startup_finished();
         }
     }
 
@@ -960,6 +979,7 @@ impl App {
                 overlay,
                 scale_factor: self.scale_factor * self.render_scale.factor(),
             });
+            startup_finished();
         }
     }
 }
@@ -1061,6 +1081,65 @@ fn config_file_path() -> io::Result<PathBuf> {
     let directory = executable_directory;
     Ok(directory.join("newphew.conf"))
 }
+
+/// Marker file next to the config file (iOS: the app's Documents folder).
+#[cfg(target_os = "ios")]
+fn ios_state_file(name: &str) -> Option<PathBuf> {
+    let mut path = config_file_path().ok()?;
+    path.set_file_name(name);
+    Some(path)
+}
+
+/// Writes any panic to `Documents/newphew-crash.log` (readable in the Files app), since a
+/// release build aborts on panic and iOS shows nothing.
+#[cfg(target_os = "ios")]
+fn install_panic_log() {
+    std::panic::set_hook(Box::new(|info| {
+        let message = format!("{info}\n");
+        eprintln!("panic: {message}");
+        if let Some(path) = ios_state_file("newphew-crash.log") {
+            let _ = fs::write(path, message);
+        }
+    }));
+}
+
+/// Called right before the GPU is set up. If the previous start never got as far as drawing
+/// a frame, it crashed, so HDR (the riskiest part of the start-up) is switched off for good
+/// by creating `Documents/newphew-no-hdr`; delete that file to try HDR again.
+/// Returns whether HDR must stay off.
+#[cfg(target_os = "ios")]
+fn startup_begin() -> bool {
+    let (Some(starting), Some(no_hdr)) = (
+        ios_state_file("newphew-starting"),
+        ios_state_file("newphew-no-hdr"),
+    ) else {
+        return false;
+    };
+    if starting.exists() {
+        let _ = fs::write(&no_hdr, "the last start crashed, so HDR is off; delete this file to retry\n");
+    }
+    let _ = fs::write(&starting, "1");
+    no_hdr.exists()
+}
+
+/// Called after a frame was drawn: the start-up worked.
+#[cfg(target_os = "ios")]
+fn startup_finished() {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        if let Some(starting) = ios_state_file("newphew-starting") {
+            let _ = fs::remove_file(starting);
+        }
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+fn startup_begin() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "ios"))]
+fn startup_finished() {}
 
 fn load_render_scale() -> RenderScale {
     let path = match config_file_path() {

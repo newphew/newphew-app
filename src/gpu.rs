@@ -862,12 +862,22 @@ fn background_clear(srgb_out: bool) -> wgpu::Color {
     }
 }
 
+static HDR_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Force SDR output (used when the previous start crashed).
+pub fn disable_hdr() {
+    HDR_DISABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Surface format used for HDR output.
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// HDR is on by default on Apple platforms (EDR on iPhone / Mac). Elsewhere it is untested,
 /// so it is opt-in with `NEWPHEW_HDR=1`. `NEWPHEW_NO_HDR=1` forces SDR everywhere.
 fn hdr_allowed() -> bool {
+    if HDR_DISABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
     if std::env::var_os("NEWPHEW_NO_HDR").is_some() {
         return false;
     }
@@ -930,6 +940,16 @@ mod ios_edr {
     }
 }
 
+/// Size of the drawable area in physical pixels. On iOS the Metal-backed view and touch
+/// coordinates cover the full screen, while `inner_size()` is restricted to the safe area.
+pub fn window_pixels(window: &winit::window::Window) -> winit::dpi::PhysicalSize<u32> {
+    if cfg!(target_os = "ios") {
+        window.outer_size()
+    } else {
+        window.inner_size()
+    }
+}
+
 /// A window surface plus the renderer that draws into it.
 pub struct Gpu {
     surface: wgpu::Surface<'static>,
@@ -950,7 +970,7 @@ impl Gpu {
         background: &[u32],
         render_size: (u32, u32),
     ) -> Result<Self, String> {
-        let size = window.inner_size();
+        let size = window_pixels(&window);
         let instance = wgpu::Instance::new(
             wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(display)),
         );

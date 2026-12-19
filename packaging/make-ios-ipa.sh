@@ -23,6 +23,18 @@ VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
 
 rm -rf "$OUT" && mkdir -p "$APP"
 cp "target/$TARGET/release/newphew" "$APP/newphew"
+
+# iOS 26+ SDK-linked apps must use the UIScene lifecycle, and iOS 27 aborts at launch
+# ("NoSceneLifecycleAdoption") if they don't. winit 0.30 only has the old app-delegate
+# lifecycle, so the executable is stamped as built with an older SDK, for which iOS keeps
+# the old behaviour. (The linker adds the SDK version of the Xcode that is installed.)
+SDK_STAMP=${NEWPHEW_IOS_SDK:-18.0}
+codesign --remove-signature "$APP/newphew" 2>/dev/null || true
+xcrun vtool -set-build-version ios "$MIN_IOS" "$SDK_STAMP" -replace \
+  -output "$APP/newphew.stamped" "$APP/newphew"
+mv "$APP/newphew.stamped" "$APP/newphew"
+chmod +x "$APP/newphew"
+xcrun vtool -show-build "$APP/newphew" | grep -E "platform|minos|sdk" || true
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@MIN_IOS@/$MIN_IOS/g" packaging/ios/Info.plist > "$APP/Info.plist"
 
 # icons: assets/icon.png -> the sizes iPhone and iPad look for (home screen icons)

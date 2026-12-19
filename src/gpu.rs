@@ -23,6 +23,10 @@ pub const OVERLAY_SLOT_H: usize = OVERLAY_H / 2;
 
 const INITIAL_CAPACITY: usize = 256;
 const ALBEDO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// Highest HDR headroom (times SDR white) the renderer will use, however bright the display.
+const MAX_HEADROOM: f32 = 4.0;
+/// How often (in frames) the display's current HDR headroom is re-read.
+const HEADROOM_POLL_FRAMES: u32 = 30;
 
 /// One circle as the shader sees it.
 #[repr(C)]
@@ -47,7 +51,9 @@ struct Params {
     overlay: [f32; 4],
     bar: [f32; 4],
     out_size: [f32; 2],
-    _pad2: [f32; 2],
+    /// HDR: how many times SDR white the display can show (1.0 = SDR).
+    headroom: f32,
+    _pad2: f32,
 }
 
 /// A pre-drawn panel (0x00RRGGBB pixels, `stride` per row). It is drawn at native
@@ -72,6 +78,10 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     srgb_out: bool,
+    /// Output is linear extended-range (scRGB, `Rgba16Float`): 1.0 = SDR white, values
+    /// above it are HDR highlights.
+    hdr: bool,
+    headroom: f32,
     output_format: wgpu::TextureFormat,
     size: (u32, u32),
     output_size: (u32, u32),
@@ -343,6 +353,8 @@ impl Renderer {
             device,
             queue,
             srgb_out: out_format.has_srgb_suffix(),
+            hdr: false,
+            headroom: 1.0,
             output_format: out_format,
             size: (w.max(1), h.max(1)),
             output_size: (w.max(1), h.max(1)),
@@ -509,6 +521,17 @@ impl Renderer {
                 },
             ],
         })
+    }
+
+    /// Switch the output to linear extended-range HDR (the target must be an `Rgba16Float`
+    /// surface configured as `ExtendedSrgbLinear`).
+    pub fn set_hdr(&mut self, enabled: bool) {
+        self.hdr = enabled;
+    }
+
+    /// How many times SDR white the display can show right now; only used in HDR.
+    pub fn set_headroom(&mut self, headroom: f32) {
+        self.headroom = headroom.clamp(1.0, MAX_HEADROOM);
     }
 
     /// Size of the surface the overlay is drawn onto (defaults to the render size).
@@ -692,14 +715,15 @@ impl Renderer {
             size: [self.size.0 as f32, self.size.1 as f32],
             ambient: frame.ambient,
             scale_factor,
-            flags: self.srgb_out as u32,
+            flags: self.srgb_out as u32 | (self.hdr as u32) << 1,
             n_blockers: n_blockers as u32,
             n_lights: (n_total - n_blockers) as u32,
             _pad: 0,
             overlay: overlay_rect,
             bar: self.bar_rect,
             out_size: [self.output_size.0 as f32, self.output_size.1 as f32],
-            _pad2: [0.0; 2],
+            headroom: if self.hdr { self.headroom } else { 1.0 },
+            _pad2: 0.0,
         };
         self.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
@@ -781,7 +805,7 @@ impl Renderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(background_clear(self.srgb_out)),
+                        load: wgpu::LoadOp::Clear(background_clear(self.srgb_out || self.hdr)),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -838,6 +862,74 @@ fn background_clear(srgb_out: bool) -> wgpu::Color {
     }
 }
 
+/// Surface format used for HDR output.
+const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// HDR is on by default on Apple platforms (EDR on iPhone / Mac). Elsewhere it is untested,
+/// so it is opt-in with `NEWPHEW_HDR=1`. `NEWPHEW_NO_HDR=1` forces SDR everywhere.
+fn hdr_allowed() -> bool {
+    if std::env::var_os("NEWPHEW_NO_HDR").is_some() {
+        return false;
+    }
+    cfg!(any(target_os = "ios", target_os = "macos")) || std::env::var_os("NEWPHEW_HDR").is_some()
+}
+
+/// How many times SDR white the display can show, or `None` if unknown.
+fn display_headroom(surface: &wgpu::Surface, adapter: &wgpu::Adapter) -> Option<f32> {
+    #[cfg(target_os = "ios")]
+    {
+        // wgpu cannot read the EDR headroom on iOS yet, so ask UIKit directly.
+        let _ = (surface, adapter);
+        ios_edr::headroom().map(|h| h.clamp(1.0, MAX_HEADROOM))
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let info = surface.display_hdr_info(adapter);
+        let apple = info.headroom;
+        // The *current* headroom can read 1.0 until HDR content is on screen, so fall back to
+        // what the display could reach.
+        let h = apple
+            .and_then(|h| h.current.filter(|c| *c > 1.05).or(h.potential))
+            .or_else(|| info.tone_map_headroom());
+        h.filter(|h| h.is_finite())
+            .map(|h| h.clamp(1.0, MAX_HEADROOM))
+    }
+}
+
+#[cfg(target_os = "ios")]
+mod ios_edr {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send, sel};
+
+    /// `UIScreen.main`'s EDR headroom (iOS 16+): the live value when it is above 1, else the
+    /// potential one. `None` when unavailable (older iOS) or the screen has no HDR.
+    pub fn headroom() -> Option<f32> {
+        // SAFETY: plain Objective-C getters on UIScreen, called from the main thread (the
+        // renderer runs on winit's main thread); every selector is checked first.
+        unsafe {
+            let screen: *mut AnyObject = msg_send![class!(UIScreen), mainScreen];
+            if screen.is_null() {
+                return None;
+            }
+            let has_current: bool = msg_send![screen, respondsToSelector: sel!(currentEDRHeadroom)];
+            let has_potential: bool =
+                msg_send![screen, respondsToSelector: sel!(potentialEDRHeadroom)];
+            let current: f64 = if has_current {
+                msg_send![screen, currentEDRHeadroom]
+            } else {
+                1.0
+            };
+            let potential: f64 = if has_potential {
+                msg_send![screen, potentialEDRHeadroom]
+            } else {
+                1.0
+            };
+            let h = if current > 1.05 { current } else { potential };
+            (h.is_finite() && h > 1.0).then_some(h as f32)
+        }
+    }
+}
+
 /// A window surface plus the renderer that draws into it.
 pub struct Gpu {
     surface: wgpu::Surface<'static>,
@@ -845,7 +937,10 @@ pub struct Gpu {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     renderer: Renderer,
+    adapter: wgpu::Adapter,
     adapter_name: String,
+    hdr: bool,
+    frames: u32,
 }
 
 impl Gpu {
@@ -875,17 +970,38 @@ impl Gpu {
             ..Default::default()
         }))
         .map_err(|e| format!("cannot create GPU device: {e}"))?;
-        let adapter_name = adapter.get_info().name;
+        let mut adapter_name = adapter.get_info().name;
 
         let caps = surface.get_capabilities(&adapter);
-        // we encode sRGB ourselves, so prefer a non-sRGB format
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| !f.has_srgb_suffix())
-            .or_else(|| caps.formats.first().copied())
-            .ok_or("surface supports no formats")?;
+        // HDR: an Rgba16Float surface in linear extended sRGB (scRGB), where 1.0 is SDR white
+        // and larger values are brighter than white. Only used when the display really has
+        // headroom; otherwise (or if the surface can't do it) we stay on the SDR path.
+        let hdr_headroom = if hdr_allowed()
+            && caps.format_capabilities.iter().any(|f| {
+                f.format == HDR_FORMAT
+                    && f.color_spaces
+                        .contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR)
+            }) {
+            display_headroom(&surface, &adapter).filter(|h| *h > 1.05)
+        } else {
+            None
+        };
+        let hdr = hdr_headroom.is_some();
+        if let Some(h) = hdr_headroom {
+            // shows up in the FPS panel (F), so HDR can be checked on a device
+            adapter_name = format!("{adapter_name} (HDR {h:.1}x)");
+        }
+        // otherwise we encode sRGB ourselves, so prefer a non-sRGB format
+        let format = if hdr {
+            HDR_FORMAT
+        } else {
+            caps.formats
+                .iter()
+                .copied()
+                .find(|f| !f.has_srgb_suffix())
+                .or_else(|| caps.formats.first().copied())
+                .ok_or("surface supports no formats")?
+        };
         let present_mode = if std::env::var_os("NEWPHEW_NOVSYNC").is_some() {
             wgpu::PresentMode::AutoNoVsync
         } else {
@@ -894,7 +1010,11 @@ impl Gpu {
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
-            color_space: wgpu::SurfaceColorSpace::Auto,
+            color_space: if hdr {
+                wgpu::SurfaceColorSpace::ExtendedSrgbLinear
+            } else {
+                wgpu::SurfaceColorSpace::Auto
+            },
             width: size.width.max(1),
             height: size.height.max(1),
             present_mode,
@@ -908,6 +1028,8 @@ impl Gpu {
         };
         surface.configure(&device, &config);
         let mut renderer = Renderer::new(&device, &queue, format, render_size.0, render_size.1);
+        renderer.set_hdr(hdr);
+        renderer.set_headroom(hdr_headroom.unwrap_or(1.0));
         renderer.resize(render_size.0, render_size.1, background);
         renderer.set_output_size(config.width, config.height);
         Ok(Self {
@@ -916,7 +1038,10 @@ impl Gpu {
             queue,
             config,
             renderer,
+            adapter,
             adapter_name,
+            hdr,
+            frames: 0,
         })
     }
 
@@ -961,6 +1086,15 @@ impl Gpu {
             }
             S::Timeout | S::Occluded | S::Validation => return,
         };
+        if self.hdr {
+            // The headroom moves with screen brightness and ambient light.
+            if self.frames % HEADROOM_POLL_FRAMES == 0 {
+                if let Some(h) = display_headroom(&self.surface, &self.adapter) {
+                    self.renderer.set_headroom(h);
+                }
+            }
+            self.frames = self.frames.wrapping_add(1);
+        }
         let view = texture.texture.create_view(&Default::default());
         self.renderer
             .set_output_size(texture.texture.width(), texture.texture.height());

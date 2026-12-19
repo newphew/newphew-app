@@ -38,9 +38,18 @@ pub const GLOW_RADIUS: f32 = 14.0;
 pub const GLOW_STRENGTH: f32 = 0.8;
 
 /// Brightness of the scene when lit only by ambient light, once any light exists.
-const AMBIENT_MIN: f32 = 0.16;
+pub const AMBIENT_MIN: f32 = 0.16;
 /// How quickly the scene fades between lit and unlit (1/seconds).
 const AMBIENT_RATE: f32 = 5.0;
+
+// HDR (only used when the display has headroom above SDR white; SDR output is unchanged).
+/// Extra brightness of the direct light and glow in HDR. The scene's own colours stay put,
+/// so lit areas gain contrast against the shadows.
+pub const HDR_LIGHT_GAIN: f32 = 1.7;
+/// Ambient level in HDR relative to SDR once lights exist (< 1 = deeper shadows).
+pub const HDR_AMBIENT_SCALE: f32 = 0.7;
+/// Light bodies are drawn this many times brighter than white, capped by the display headroom.
+pub const HDR_BODY_BOOST: f32 = 3.0;
 
 /// WGSL `const` declarations for the shader, generated from the values above.
 pub fn wgsl_constants() -> String {
@@ -51,7 +60,11 @@ pub fn wgsl_constants() -> String {
          const SOFT_RADIUS: f32 = {SOFT_RADIUS:?};\n\
          const AA_RADIUS: f32 = {AA_RADIUS:?};\n\
          const GLOW_RADIUS: f32 = {GLOW_RADIUS:?};\n\
-         const GLOW_STRENGTH: f32 = {GLOW_STRENGTH:?};\n"
+         const GLOW_STRENGTH: f32 = {GLOW_STRENGTH:?};\n\
+         const AMBIENT_MIN: f32 = {AMBIENT_MIN:?};\n\
+         const HDR_LIGHT_GAIN: f32 = {HDR_LIGHT_GAIN:?};\n\
+         const HDR_AMBIENT_SCALE: f32 = {HDR_AMBIENT_SCALE:?};\n\
+         const HDR_BODY_BOOST: f32 = {HDR_BODY_BOOST:?};\n"
     )
 }
 

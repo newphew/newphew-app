@@ -32,8 +32,8 @@ ray traced per pixel against every normal circle.
 | Windows | `newphew.exe` | `cargo build --release` on Windows |
 | macOS | `Newphew.app` (universal) | `bash packaging/make-macos-app.sh` on a Mac |
 | Linux | `newphew-linux-x64.tar.gz` & `newphew-linux-x64.AppImage` | `cargo build --release`, then `bash packaging/make-linux-packages.sh` |
-
 | Android | `newphew-android-arm64.apk` | `bash packaging/make-android-apk.sh` (see below) |
+| iOS | `newphew-ios-arm64.ipa` (unsigned) | `bash packaging/make-ios-ipa.sh` on a Mac with Xcode (see below) |
 
 Linux build deps: `curl libasound2-dev libx11-dev libxkbcommon-dev libwayland-dev`.
 Linux runtime: ALSA (`libasound.so.2`), plus X11 or Wayland.
@@ -51,6 +51,31 @@ The first run creates a signing key in `~/.config/newphew/` (with its password b
 **Keep that key**: Android only installs an update over an existing copy if it is signed
 with the same key. Use `NEWPHEW_ABIS="arm64-v8a x86_64"` for an APK that also runs on an
 emulator. The app is a pure-native `NativeActivity` (no Java), min Android 7.
+
+### iOS (sideloaded IPA)
+
+One-time setup on a Mac: install Xcode (the iPhoneOS SDK is needed, the command line tools
+alone are not enough) and Rust. Then:
+
+    bash packaging/make-ios-ipa.sh
+
+This writes `dist-ios/newphew-ios-arm64.ipa` (iOS 14+). The IPA is
+**unsigned on purpose**: install it with a sideloader, which will sign it with your
+own Apple ID. The touch controls are the same as on Android (the controls bar has the buttons).
+The render-scale setting is stored in the app's `Documents` folder.
+
+### HDR
+
+On displays with HDR, the scene is presented as extended-range HDR (a 16-bit float
+surface in linear extended sRGB, where 1.0 is SDR white).
+
+- **iPhone / iPad**: on by default when the screen has EDR headroom (iOS 16+). The headroom is
+  re-read twice a second, since it follows screen brightness.
+- **macOS**: on by default on an XDR / HDR display; otherwise SDR.
+- **Windows / Linux**: untested, so opt in with `NEWPHEW_HDR=1`.
+- `NEWPHEW_NO_HDR=1` forces SDR everywhere. On a desktop, `F` shows `(HDR 3.2x)` after the GPU
+  name when HDR is active (the number is the headroom in use). The FPS panel has no touch
+  shortcut, so on iOS HDR is checked by eye.
 
 ### Notes
 - Runs at 30 FPS while the window is unfocused.

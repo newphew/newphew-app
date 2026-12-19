@@ -1,7 +1,8 @@
 //! Newphew
 //!
 //! The app lives in this library so the same code runs as a desktop binary (`main.rs`)
-//! and as an Android `cdylib` (`android_main` below).
+//! and as an Android `cdylib` (`android_main` below). iOS runs the desktop binary: winit
+//! starts `UIApplicationMain` itself.
 
 mod audio;
 mod gpu;
@@ -20,7 +21,7 @@ use std::time::{Duration, Instant};
 use sysinfo::System;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, MouseButton, Touch, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -74,9 +75,16 @@ fn side_for_height(height: usize, controls: bool) -> usize {
 
 fn scene_layout(window: (usize, usize), controls: bool) -> SceneLayout {
     let side = window.0.min(side_for_height(window.1, controls)).max(1);
+    // On a tall iPhone screen the scene + bar block is centred vertically, which keeps the
+    // scene clear of the Dynamic Island / notch. Everywhere else it sits at the top.
+    let top = if cfg!(target_os = "ios") {
+        window.1.saturating_sub(window_for_side(side, controls).1) / 2
+    } else {
+        0
+    };
     SceneLayout {
         side,
-        origin: ((window.0 - side) / 2, 0),
+        origin: ((window.0 - side) / 2, top),
     }
 }
 
@@ -220,7 +228,7 @@ struct App {
     movements_last_second: usize,
 }
 
-/// Desktop entry point, called from `main.rs`.
+/// Desktop / iOS entry point, called from `main.rs`.
 #[cfg(not(target_os = "android"))]
 pub fn run() {
     let event_loop = EventLoop::new().expect("failed to create event loop");
@@ -267,7 +275,7 @@ fn run_app(event_loop: EventLoop<()>) {
         window_size: (DEFAULT_SIZE, DEFAULT_SIZE),
         scene_origin: (0, 0),
         render_size: render_scale.dimensions((DEFAULT_SIZE, DEFAULT_SIZE)),
-        controls_visible: cfg!(target_os = "android"),
+        controls_visible: cfg!(any(target_os = "android", target_os = "ios")),
         touch_id: None,
         bar_pressed: None,
         bar_lit_until: Instant::now(),
@@ -297,17 +305,25 @@ impl ApplicationHandler for App {
         if self.window.is_some() {
             return;
         }
+        let attributes = Window::default_attributes()
+            .with_title("Newphew")
+            .with_window_icon(Some(window_icon()))
+            .with_inner_size(LogicalSize::new(
+                DEFAULT_SIZE as f64,
+                DEFAULT_SIZE as f64,
+            ));
+        #[cfg(target_os = "ios")]
+        let attributes = {
+            use winit::platform::ios::{ScreenEdge, WindowAttributesExtIOS};
+            attributes
+                .with_prefers_status_bar_hidden(true)
+                .with_prefers_home_indicator_hidden(true)
+                // swipes from the edges must not steal the first touch of a throw
+                .with_preferred_screen_edges_deferring_system_gestures(ScreenEdge::ALL)
+        };
         let window = Arc::new(
             event_loop
-                .create_window(
-                    Window::default_attributes()
-                        .with_title("Newphew")
-                        .with_window_icon(Some(window_icon()))
-                        .with_inner_size(LogicalSize::new(
-                            DEFAULT_SIZE as f64,
-                            DEFAULT_SIZE as f64,
-                        )),
-                )
+                .create_window(attributes)
                 .expect("failed to create window"),
         );
         self.scale_factor = window.scale_factor() as f32;
@@ -488,8 +504,8 @@ impl App {
             return; // minimised
         }
         // Keep the window shaped like scene + controls bar (a square plus the bar).
-        // Android decides the window size itself, so it is only laid out there.
-        #[cfg(not(target_os = "android"))]
+        // Android and iOS decide the window size themselves, so it is only laid out there.
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             let controls = self.controls_visible;
             let side = square_resize_side(
@@ -1008,7 +1024,15 @@ fn config_file_path() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no app data directory"))
 }
 
-#[cfg(not(target_os = "android"))]
+/// iOS: the app bundle is read-only, so the config lives in the app's Documents folder.
+#[cfg(target_os = "ios")]
+fn config_file_path() -> io::Result<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no HOME directory"))?;
+    Ok(PathBuf::from(home).join("Documents").join("newphew.conf"))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn config_file_path() -> io::Result<PathBuf> {
     let executable = std::env::current_exe()?;
     let executable_directory = executable
@@ -1079,7 +1103,7 @@ fn point_in_rect(x: f32, y: f32, rect: (usize, usize, usize, usize)) -> bool {
         && y < rect.1.saturating_add(rect.3) as f32
 }
 
-#[cfg_attr(target_os = "android", allow(dead_code))]
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 fn square_resize_side(current: (usize, usize), previous: (usize, usize)) -> usize {
     if current.0.abs_diff(previous.0) >= current.1.abs_diff(previous.1) {
         current.0

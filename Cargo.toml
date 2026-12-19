@@ -1,6 +1,6 @@
 [package]
 name = "newphew"
-version = "2.4.0"
+version = "2.5.0"
 edition = "2021"
 description = "Newphew"
 build = "build.rs"
@@ -31,6 +31,10 @@ sysinfo = { version = "0.35", default-features = false, features = ["system"] }
 winit = { version = "0.30", features = ["android-native-activity"] }
 android_logger = "0.15"
 log = "0.4"
+
+[target.'cfg(target_os = "ios")'.dependencies]
+# wgpu can't read the screen's EDR headroom on iOS yet, so gpu.rs asks UIScreen itself
+objc2 = "0.6"
 
 [build-dependencies]
 winresource = "0.1"

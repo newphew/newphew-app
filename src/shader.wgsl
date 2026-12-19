@@ -18,12 +18,14 @@ struct Params {
     ambient: f32,
     scale_factor: f32,
     flags: u32,         // bit 0: the output format is *_srgb (hardware encodes for us)
+                        // bit 1: HDR output, linear extended range (1.0 = SDR white, may exceed 1)
     n_blockers: u32,
     n_lights: u32,
     _pad: u32,
     overlay: vec4<f32>, // x, y, w, h of the menu / fps panel in output pixels (w == 0: none)
     bar: vec4<f32>,     // x, y, w, h of the controls bar in output pixels (w == 0: none)
     out_size: vec2<f32>, // size of the output surface in pixels
+    headroom: f32,      // HDR: times SDR white the display can show (1.0 in SDR)
 }
 
 struct Circle {
@@ -61,9 +63,29 @@ fn unpack_color(c: u32) -> vec3<f32> {
     return vec3<f32>(f32((c >> 16u) & 255u), f32((c >> 8u) & 255u), f32(c & 255u)) / 255.0;
 }
 
+fn is_hdr() -> bool {
+    return (params.flags & 2u) != 0u;
+}
+
+/// HDR highlight shoulder. Everything up to SDR white is left exactly as it is; above that the
+/// brightest channel rolls off smoothly towards the display's headroom (so nothing clips
+/// harshly), the hue is kept, and the hottest highlights bleed towards white.
+fn hdr_shoulder(c: vec3<f32>) -> vec3<f32> {
+    let m = max(c.r, max(c.g, c.b));
+    if m <= 1.0 {
+        return c;
+    }
+    let span = max(params.headroom - 1.0, 0.001);
+    let nm = 1.0 + span * (1.0 - exp(-(m - 1.0) / span));
+    var n = c * (nm / m);
+    let t = 0.5 * (nm - 1.0) / span;
+    n = n + (vec3<f32>(nm) - n) * t;
+    return n;
+}
+
 /// sRGB-encoded colour -> value to write to the output.
 fn srgb_to_output(c: vec3<f32>) -> vec3<f32> {
-    if (params.flags & 1u) != 0u {
+    if (params.flags & 3u) != 0u {
         return srgb_to_linear(c);
     }
     return c;
@@ -71,6 +93,9 @@ fn srgb_to_output(c: vec3<f32>) -> vec3<f32> {
 
 /// Linear colour -> value to write to the output.
 fn linear_to_output(c: vec3<f32>) -> vec3<f32> {
+    if is_hdr() {
+        return max(c, vec3<f32>(0.0));
+    }
     if (params.flags & 1u) != 0u {
         return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
     }
@@ -121,7 +146,12 @@ fn fs_circle_albedo(i: CircleVsOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_circle_out(i: CircleVsOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(srgb_to_output(unpack_color(i.color)), circle_coverage(i));
+    var rgb = srgb_to_output(unpack_color(i.color));
+    if is_hdr() {
+        // light bodies are the hottest thing on screen
+        rgb = rgb * min(params.headroom, HDR_BODY_BOOST);
+    }
+    return vec4<f32>(rgb, circle_coverage(i));
 }
 
 // ---------------------------------------------------------------- lighting
@@ -231,7 +261,19 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         glow += rgb * (GLOW_STRENGTH / (1.0 + d2 / (glow_radius * glow_radius)) * window * visibility * facing);
     }
 
-    var c = srgb_to_linear(albedo_srgb) * (params.ambient + irradiance) + glow;
+    var ambient = params.ambient;
+    var gain = 1.0;
+    if is_hdr() {
+        // deeper shadows and hotter lights; the unlit scene (ambient 1) is untouched
+        let lit_amount = clamp((params.ambient - AMBIENT_MIN) / (1.0 - AMBIENT_MIN), 0.0, 1.0);
+        ambient = params.ambient * mix(HDR_AMBIENT_SCALE, 1.0, lit_amount);
+        gain = HDR_LIGHT_GAIN;
+    }
+    var c = srgb_to_linear(albedo_srgb) * (ambient + irradiance * gain) + glow * gain;
+
+    if is_hdr() {
+        return vec4<f32>(hdr_shoulder(c), 1.0);
+    }
 
     // Soft clip: scale into range, then bleed the excess towards white.
     let m = max(c.r, max(c.g, c.b));

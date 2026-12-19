@@ -67,24 +67,15 @@ The render-scale setting is stored in the app's `Documents` folder.
 
 ### HDR
 
-On displays with HDR headroom the scene is presented as extended-range HDR (a 16-bit float
-surface in linear extended sRGB, where 1.0 is SDR white). Lights then get a real punch: direct
-light and glow are brighter, shadows deeper, and the light bodies are drawn several times
-brighter than white, with a smooth highlight roll-off up to what the screen can show. Everything
-up to SDR white, including the menu, looks the same as in SDR.
+On displays with HDR headroom the scene is presented as extended-range HDR, and lights are brighter.
 
-- **iPhone / iPad**: on by default when the screen has EDR headroom (iOS 16+). The headroom is
-  re-read twice a second, since it follows screen brightness.
+- **iPhone / iPad**: on by default when the screen has EDR headroom (iOS 16+)
 - **macOS**: on by default on an XDR / HDR display; otherwise SDR.
 - **Windows / Linux**: untested, so opt in with `NEWPHEW_HDR=1`.
 - `NEWPHEW_NO_HDR=1` forces SDR everywhere. On a desktop, `F` shows `(HDR 3.2x)` after the GPU
-  name when HDR is active (the number is the headroom in use). The FPS panel has no touch
-  shortcut, so on iOS HDR is checked by eye.
+  name when HDR is active (the number is the headroom in use).
 
 ### Notes
 - Runs at 30 FPS while the window is unfocused.
-- Keeps the window square while resizing.
-- The pause menu and FPS panel are drawn at native resolution on top of the scene, so the render scale never affects them; the menu scales with the window size.
-- Uses logical window sizing and renders at the display's physical resolution for sharp high-DPI output.
 - Windows binary and macOS app are unsigned, so SmartScreen or Gatekeeper may warn on first launch.
 - uses a bundled Comic Relief font (SIL Open Font License, see `assets/ComicRelief-OFL.txt`).

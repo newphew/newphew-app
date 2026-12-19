@@ -7,7 +7,7 @@ pub const DEFAULT_SIZE: usize = 720;
 pub struct FpsMetadata {
     pub operating_system: String,
     pub gpu: String,
-    pub total_memory_gb: Option<u64>,
+    pub total_memory_mb: Option<u64>,
 }
 
 pub type MenuRect = (usize, usize, usize, usize);
@@ -16,6 +16,7 @@ pub type MenuRect = (usize, usize, usize, usize);
 pub enum MenuView {
     Main,
     Controls,
+    Options,
 }
 
 pub struct MenuLayout {
@@ -43,8 +44,9 @@ const MENU_CONTROLS: [&str; 9] = [
 pub fn menu_layout(w: usize, h: usize, view: MenuView) -> MenuLayout {
     let panel_width = 520.min(w);
     let panel_height = match view {
-        MenuView::Main => 196.min(h),
+        MenuView::Main => 256.min(h),
         MenuView::Controls => 360.min(h),
+        MenuView::Options => 320.min(h),
     };
     let panel = (
         (w - panel_width) / 2,
@@ -57,8 +59,9 @@ pub fn menu_layout(w: usize, h: usize, view: MenuView) -> MenuLayout {
     let button_height = 42;
     let buttons = match view {
         MenuView::Main => vec![
-            (x, panel.1 + 64, button_width, button_height),
-            (x, panel.1 + 114, button_width, button_height),
+            (x, panel.1 + 56, button_width, button_height),
+            (x, panel.1 + 108, button_width, button_height),
+            (x, panel.1 + 160, button_width, button_height),
         ],
         MenuView::Controls => vec![(
             x,
@@ -66,6 +69,9 @@ pub fn menu_layout(w: usize, h: usize, view: MenuView) -> MenuLayout {
             button_width,
             button_height,
         )],
+        MenuView::Options => (0..4)
+            .map(|index| (x, panel.1 + 64 + index * 48, button_width, button_height))
+            .collect(),
     };
     MenuLayout { panel, buttons }
 }
@@ -129,7 +135,9 @@ impl Scene {
         circles: usize,
         lights: usize,
         movements: usize,
+        output_size: (usize, usize),
         render_size: (usize, usize),
+        render_scale_percent: u32,
         metadata: &FpsMetadata,
     ) -> Option<(usize, usize, usize, usize)> {
         if w == 0 || h == 0 {
@@ -141,11 +149,14 @@ impl Scene {
             format!("{circles} circles | {lights} lights | {movements} movements/sec"),
             metadata.operating_system.clone(),
             metadata.gpu.clone(),
-            metadata.total_memory_gb.map_or_else(
+            metadata.total_memory_mb.map_or_else(
                 || "Memory unavailable".to_owned(),
-                |memory| format!("Mem: {memory} GB"),
+                |memory| format!("Mem: {memory} MB"),
             ),
-            format!("Render: {}x{}", render_size.0, render_size.1),
+            format!(
+                "Render: {} x {} @ {}%: ({} x {})",
+                output_size.0, output_size.1, render_scale_percent, render_size.0, render_size.1
+            ),
         ];
         let font_size = 14.0;
         let Some(line_metrics) = self.font.horizontal_line_metrics(font_size) else {
@@ -227,6 +238,8 @@ impl Scene {
         h: usize,
         view: MenuView,
         selected: usize,
+        output_size: (usize, usize),
+        active_scale_percent: u32,
     ) -> MenuLayout {
         let layout = menu_layout(w, h, view);
         fill_rect(fb, w, h, layout.panel, pack(INK));
@@ -251,7 +264,10 @@ impl Scene {
                     WHITE,
                     true,
                 );
-                for (index, label) in ["Back to newphew app", "View controls"].iter().enumerate() {
+                for (index, label) in ["Back to newphew app", "View controls", "Options"]
+                    .iter()
+                    .enumerate()
+                {
                     self.draw_menu_button(
                         fb,
                         w,
@@ -288,6 +304,51 @@ impl Scene {
                     );
                 }
                 self.draw_menu_button(fb, w, h, layout.buttons[0], "Back to menu", selected == 0);
+            }
+            MenuView::Options => {
+                self.draw_text(
+                    fb,
+                    w,
+                    h,
+                    "Options",
+                    24.0,
+                    layout.panel.0 as f32 + layout.panel.2 as f32 / 2.0,
+                    layout.panel.1 as f32 + 16.0,
+                    WHITE,
+                    true,
+                );
+                self.draw_text(
+                    fb,
+                    w,
+                    h,
+                    &format!("Current render scale: {active_scale_percent}%"),
+                    14.0,
+                    layout.panel.0 as f32 + 24.0,
+                    layout.panel.1 as f32 + 44.0,
+                    WHITE,
+                    false,
+                );
+                let labels = [50, 75, 100].map(|percent| {
+                    let render_width =
+                        (output_size.0 as f64 * percent as f64 / 100.0).round() as usize;
+                    let render_height =
+                        (output_size.1 as f64 * percent as f64 / 100.0).round() as usize;
+                    format!(
+                        "{} x {} @ {}%: ({} x {})",
+                        output_size.0, output_size.1, percent, render_width, render_height
+                    )
+                });
+                for (index, label) in labels.iter().enumerate() {
+                    self.draw_menu_button(
+                        fb,
+                        w,
+                        h,
+                        layout.buttons[index],
+                        label,
+                        index == selected,
+                    );
+                }
+                self.draw_menu_button(fb, w, h, layout.buttons[3], "Back to menu", selected == 3);
             }
         }
         layout
@@ -591,9 +652,22 @@ mod tests {
         let metadata = FpsMetadata {
             operating_system: "macOS 27.3 ARM64".to_owned(),
             gpu: "Apple M4".to_owned(),
-            total_memory_gb: Some(32),
+            total_memory_mb: Some(32 * 1024),
         };
-        scene.draw_fps(&mut fb, w, h, 29.9, 33.4, 12, 2, 24, (720, 720), &metadata);
+        scene.draw_fps(
+            &mut fb,
+            w,
+            h,
+            29.9,
+            33.4,
+            12,
+            2,
+            24,
+            (1080, 1080),
+            (720, 720),
+            67,
+            &metadata,
+        );
         assert_eq!(fb[8 * w + 8], pack(INK));
         assert_eq!(fb[100 * w + 8], pack(INK));
         assert!(fb.iter().any(|&pixel| pixel == pack(WHITE)));
@@ -604,13 +678,17 @@ mod tests {
         let scene = Scene::new();
         let (w, h) = (720usize, 720usize);
         let mut fb = vec![0; w * h];
-        let main = scene.draw_menu(&mut fb, w, h, MenuView::Main, 0);
-        assert_eq!(main.panel, (100, 262, 520, 196));
-        assert_eq!(main.buttons.len(), 2);
+        let main = scene.draw_menu(&mut fb, w, h, MenuView::Main, 0, (1080, 1080), 100);
+        assert_eq!(main.panel, (100, 232, 520, 256));
+        assert_eq!(main.buttons.len(), 3);
 
-        let controls = scene.draw_menu(&mut fb, w, h, MenuView::Controls, 0);
+        let controls = scene.draw_menu(&mut fb, w, h, MenuView::Controls, 0, (1080, 1080), 100);
         assert_eq!(controls.panel, (100, 180, 520, 360));
         assert_eq!(controls.buttons.len(), 1);
+
+        let options = scene.draw_menu(&mut fb, w, h, MenuView::Options, 0, (1080, 1080), 50);
+        assert_eq!(options.panel, (100, 200, 520, 320));
+        assert_eq!(options.buttons.len(), 4);
         assert!(fb.contains(&pack(WHITE)));
     }
 }

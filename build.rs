@@ -8,13 +8,18 @@ const EXTENSIONS: [&str; 4] = ["mp3", "wav", "ogg", "flac"];
 
 fn main() {
     println!("cargo:rerun-if-changed=assets");
+    println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=build.rs");
 
     embed_sounds();
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winresource::WindowsResource::new();
-        res.set_icon("assets/icon.ico")
+        let icon_path = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
+            .join("assets/icon.ico")
+            .to_string_lossy()
+            .into_owned();
+        res.set_icon(&icon_path)
             .set("ProductName", "Newphew")
             .set("FileDescription", "Newphew");
         res.compile().expect("failed to compile Windows resources");

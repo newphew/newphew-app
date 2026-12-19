@@ -63,10 +63,12 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     srgb_out: bool,
+    output_format: wgpu::TextureFormat,
     size: (u32, u32),
 
     base_tex: wgpu::Texture,
     albedo_tex: wgpu::Texture,
+    scene_output_tex: wgpu::Texture,
     overlay_tex: wgpu::Texture,
     params_buf: wgpu::Buffer,
     circle_buf: wgpu::Buffer,
@@ -74,13 +76,17 @@ pub struct Renderer {
 
     layout0: wgpu::BindGroupLayout,
     layout1: wgpu::BindGroupLayout,
+    present_layout: wgpu::BindGroupLayout,
+    present_sampler: wgpu::Sampler,
     group0: wgpu::BindGroup,
     group1: wgpu::BindGroup,
+    present_group: wgpu::BindGroup,
 
     albedo_pipeline: wgpu::RenderPipeline,
     light_pipeline: wgpu::RenderPipeline,
     body_pipeline: wgpu::RenderPipeline,
     overlay_pipeline: wgpu::RenderPipeline,
+    present_pipeline: wgpu::RenderPipeline,
 
     circles: Vec<GpuCircle>,
     rgba: Vec<u8>,
@@ -138,6 +144,22 @@ impl Renderer {
             label: Some("albedo + overlay"),
             entries: &[entry(0, frag, texture()), entry(1, frag, texture())],
         });
+        let present_texture = wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        };
+        let present_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rendered scene"),
+            entries: &[
+                entry(0, frag, present_texture),
+                entry(
+                    1,
+                    frag,
+                    wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                ),
+            ],
+        });
         let layout_circles = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("circles"),
             bind_group_layouts: &[Some(&layout0)],
@@ -146,6 +168,11 @@ impl Renderer {
         let layout_full = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("fullscreen"),
             bind_group_layouts: &[Some(&layout0), Some(&layout1)],
+            immediate_size: 0,
+        });
+        let layout_present = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("present"),
+            bind_group_layouts: &[Some(&layout0), Some(&layout1), Some(&present_layout)],
             immediate_size: 0,
         });
 
@@ -249,6 +276,15 @@ impl Renderer {
             None,
             false,
         );
+        let present_pipeline = make(
+            "present",
+            &layout_present,
+            "vs_present",
+            "fs_present",
+            out_format,
+            None,
+            false,
+        );
 
         let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("params"),
@@ -272,29 +308,48 @@ impl Renderer {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
+        let present_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("render scale sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let (base_tex, albedo_tex) = Self::create_scene_textures(&device, w.max(1), h.max(1));
+        let scene_output_tex = Self::create_output_texture(&device, out_format, w.max(1), h.max(1));
         let group0 = Self::make_group0(&device, &layout0, &params_buf, &circle_buf);
         let group1 = Self::make_group1(&device, &layout1, &albedo_tex, &overlay_tex);
+        let present_group = Self::make_present_group(
+            &device,
+            &present_layout,
+            &scene_output_tex,
+            &present_sampler,
+        );
 
         Self {
             device,
             queue,
             srgb_out: out_format.has_srgb_suffix(),
+            output_format: out_format,
             size: (w.max(1), h.max(1)),
             base_tex,
             albedo_tex,
+            scene_output_tex,
             overlay_tex,
             params_buf,
             circle_buf,
             capacity: INITIAL_CAPACITY,
             layout0,
             layout1,
+            present_layout,
+            present_sampler,
             group0,
             group1,
+            present_group,
             albedo_pipeline,
             light_pipeline,
             body_pipeline,
             overlay_pipeline,
+            present_pipeline,
             circles: Vec::new(),
             rgba: Vec::new(),
         }
@@ -347,6 +402,29 @@ impl Renderer {
         )
     }
 
+    fn create_output_texture(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        w: u32,
+        h: u32,
+    ) -> wgpu::Texture {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("scaled scene output"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    }
+
     fn make_group0(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
@@ -393,6 +471,29 @@ impl Renderer {
         })
     }
 
+    fn make_present_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        scene_output: &wgpu::Texture,
+        sampler: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
+        let view = scene_output.create_view(&Default::default());
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scaled scene output"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        })
+    }
+
     /// Resize the scene and upload the new pre-rendered background (0x00RRGGBB).
     pub fn resize(&mut self, w: u32, h: u32, background: &[u32]) {
         let (w, h) = (w.max(1), h.max(1));
@@ -405,6 +506,14 @@ impl Renderer {
                 &self.layout1,
                 &self.albedo_tex,
                 &self.overlay_tex,
+            );
+            self.scene_output_tex =
+                Self::create_output_texture(&self.device, self.output_format, w, h);
+            self.present_group = Self::make_present_group(
+                &self.device,
+                &self.present_layout,
+                &self.scene_output_tex,
+                &self.present_sampler,
             );
             self.size = (w, h);
         }
@@ -566,6 +675,7 @@ impl Renderer {
         );
 
         let albedo_view = self.albedo_tex.create_view(&Default::default());
+        let scene_output_view = self.scene_output_tex.create_view(&Default::default());
         if n_blockers > 0 {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("circles -> albedo"),
@@ -593,7 +703,7 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("lighting"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
+                    view: &scene_output_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -620,6 +730,29 @@ impl Renderer {
                 pass.draw(0..6, 0..1);
             }
         }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("present scaled scene"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.present_pipeline);
+            pass.set_bind_group(0, &self.group0, &[]);
+            pass.set_bind_group(1, &self.group1, &[]);
+            pass.set_bind_group(2, &self.present_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
         self.queue.submit([encoder.finish()]);
     }
 }
@@ -639,6 +772,7 @@ impl Gpu {
         window: Arc<winit::window::Window>,
         display: winit::event_loop::OwnedDisplayHandle,
         background: &[u32],
+        render_size: (u32, u32),
     ) -> Result<Self, String> {
         let size = window.inner_size();
         let instance = wgpu::Instance::new(
@@ -692,8 +826,8 @@ impl Gpu {
             view_formats: vec![],
         };
         surface.configure(&device, &config);
-        let mut renderer = Renderer::new(&device, &queue, format, config.width, config.height);
-        renderer.resize(config.width, config.height, background);
+        let mut renderer = Renderer::new(&device, &queue, format, render_size.0, render_size.1);
+        renderer.resize(render_size.0, render_size.1, background);
         Ok(Self {
             surface,
             device,
@@ -709,12 +843,12 @@ impl Gpu {
     }
 
     /// Resize the swap chain and the scene; `background` is the new pre-rendered backdrop.
-    pub fn resize(&mut self, w: u32, h: u32, background: &[u32]) {
+    pub fn resize(&mut self, w: u32, h: u32, render_w: u32, render_h: u32, background: &[u32]) {
         self.config.width = w.max(1);
         self.config.height = h.max(1);
         self.surface.configure(&self.device, &self.config);
         self.renderer
-            .resize(self.config.width, self.config.height, background);
+            .resize(render_w.max(1), render_h.max(1), background);
     }
 
     pub fn render(&mut self, frame: &FrameInput) {

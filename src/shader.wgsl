@@ -36,6 +36,8 @@ struct Circle {
 
 @group(1) @binding(0) var albedo_tex: texture_2d<f32>;
 @group(1) @binding(1) var overlay_tex: texture_2d<f32>;
+@group(2) @binding(0) var rendered_scene: texture_2d<f32>;
+@group(2) @binding(1) var rendered_sampler: sampler;
 
 // ---------------------------------------------------------------- colour helpers
 
@@ -254,4 +256,23 @@ fn vs_overlay(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
 fn fs_overlay(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let t = textureLoad(overlay_tex, vec2<i32>(frag.xy / params.scale_factor), 0);
     return vec4<f32>(srgb_to_output(t.rgb), 1.0);
+}
+
+struct PresentVertexOutput {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_present(@builtin(vertex_index) vi: u32) -> PresentVertexOutput {
+    let p = vec2<f32>(f32((vi << 1u) & 2u), f32(vi & 2u));
+    var out: PresentVertexOutput;
+    out.pos = vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x, 1.0 - p.y);
+    return out;
+}
+
+@fragment
+fn fs_present(i: PresentVertexOutput) -> @location(0) vec4<f32> {
+    return textureSample(rendered_scene, rendered_sampler, i.uv);
 }

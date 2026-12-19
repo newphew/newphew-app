@@ -12,6 +12,9 @@ mod reference;
 mod render;
 
 use std::collections::VecDeque;
+use std::fs;
+use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use sysinfo::System;
@@ -20,7 +23,7 @@ use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{Icon, Window, WindowId};
 
 use audio::Smacks;
 use gpu::{FrameInput, Gpu, Overlay, OVERLAY_H, OVERLAY_W};
@@ -47,6 +50,51 @@ enum MenuState {
     Closed,
     Main { selected: usize },
     Controls,
+    Options { selected: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenderScale {
+    Half,
+    ThreeQuarters,
+    Full,
+}
+
+impl RenderScale {
+    const OPTIONS: [Self; 3] = [Self::Half, Self::ThreeQuarters, Self::Full];
+
+    fn percent(self) -> u32 {
+        match self {
+            Self::Half => 50,
+            Self::ThreeQuarters => 75,
+            Self::Full => 100,
+        }
+    }
+
+    fn dimensions(self, (width, height): (usize, usize)) -> (usize, usize) {
+        let percent = self.percent() as f64 / 100.0;
+        (
+            ((width as f64 * percent).round() as usize).max(1),
+            ((height as f64 * percent).round() as usize).max(1),
+        )
+    }
+
+    fn factor(self) -> f32 {
+        self.percent() as f32 / 100.0
+    }
+
+    fn from_index(index: usize) -> Self {
+        Self::OPTIONS[index.min(Self::OPTIONS.len() - 1)]
+    }
+
+    fn from_config(value: &str) -> Option<Self> {
+        match value.trim().trim_end_matches('%') {
+            "50" => Some(Self::Half),
+            "75" => Some(Self::ThreeQuarters),
+            "100" => Some(Self::Full),
+            _ => None,
+        }
+    }
 }
 
 struct App {
@@ -57,8 +105,10 @@ struct App {
     gpu: Option<Gpu>,
     fps_metadata: Option<FpsMetadata>,
     scale_factor: f32,
+    render_scale: RenderScale,
     ambient: f32,
     size: (usize, usize),
+    render_size: (usize, usize),
     focused: bool,
     input: Input,
     mouse_pos: Option<(f32, f32)>,
@@ -79,6 +129,7 @@ struct App {
 fn main() {
     let event_loop = EventLoop::new().expect("failed to create event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
+    let render_scale = load_render_scale();
     let mut app = App {
         scene: Scene::new(),
         smacks: Smacks::load(),
@@ -87,8 +138,10 @@ fn main() {
         gpu: None,
         fps_metadata: None,
         scale_factor: 1.0,
+        render_scale,
         ambient: 1.0,
         size: (DEFAULT_SIZE, DEFAULT_SIZE),
+        render_size: render_scale.dimensions((DEFAULT_SIZE, DEFAULT_SIZE)),
         focused: true,
         input: Input::default(),
         mouse_pos: None,
@@ -117,6 +170,7 @@ impl ApplicationHandler for App {
                 .create_window(
                     Window::default_attributes()
                         .with_title("Newphew")
+                        .with_window_icon(Some(window_icon()))
                         .with_inner_size(LogicalSize::new(
                             DEFAULT_SIZE as f64,
                             DEFAULT_SIZE as f64,
@@ -127,11 +181,13 @@ impl ApplicationHandler for App {
         self.scale_factor = window.scale_factor() as f32;
         let size = window.inner_size();
         self.size = (size.width as usize, size.height as usize);
-        let background = self.scene.render(self.size.0, self.size.1);
+        self.render_size = self.render_scale.dimensions(self.size);
+        let background = self.scene.render(self.render_size.0, self.render_size.1);
         let gpu = Gpu::new(
             window.clone(),
             event_loop.owned_display_handle(),
             &background,
+            (self.render_size.0 as u32, self.render_size.1 as u32),
         )
         .unwrap_or_else(|e| panic!("failed to start the GPU renderer: {e}"));
         self.fps_metadata = Some(collect_fps_metadata(gpu.adapter_name()));
@@ -198,6 +254,24 @@ impl ApplicationHandler for App {
 }
 
 impl App {
+    fn update_render_size(&mut self, output_size_changed: bool) {
+        let render_size = self.render_scale.dimensions(self.size);
+        if !output_size_changed && render_size == self.render_size {
+            return;
+        }
+        self.render_size = render_size;
+        let background = self.scene.render(render_size.0, render_size.1);
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.resize(
+                self.size.0 as u32,
+                self.size.1 as u32,
+                render_size.0 as u32,
+                render_size.1 as u32,
+                &background,
+            );
+        }
+    }
+
     fn redraw(&mut self) {
         let Some(window) = self.window.clone() else {
             return;
@@ -220,12 +294,9 @@ impl App {
             window.request_redraw();
             return;
         }
-        if (nw, nh) != self.size {
+        let size_changed = (nw, nh) != self.size;
+        if size_changed {
             self.size = (nw, nh);
-            let background = self.scene.render(nw, nh);
-            if let Some(gpu) = self.gpu.as_mut() {
-                gpu.resize(nw as u32, nh as u32, &background);
-            }
         }
         self.scale_factor = window.scale_factor() as f32;
         let (w, h) = (
@@ -239,9 +310,11 @@ impl App {
         let pressed = std::mem::take(&mut self.input.pressed);
         let click = std::mem::take(&mut self.input.click);
         if self.handle_menu_input(&pressed, click, mouse_pos, w, h) {
+            self.update_render_size(size_changed);
             self.draw_menu_frame(w, h);
             return;
         }
+        self.update_render_size(size_changed);
         let was_pressed = |key: KeyCode| pressed.contains(&key);
         let mouse_down = self.input.mouse_down;
         let shift = self.input.shift;
@@ -372,6 +445,8 @@ impl App {
                         lights,
                         self.movements_last_second,
                         self.size,
+                        self.render_size,
+                        self.render_scale.percent(),
                         metadata,
                     )
                     .map(|rect| (sw, rect));
@@ -388,7 +463,7 @@ impl App {
                 circles: &self.circles,
                 ambient: self.ambient,
                 overlay,
-                scale_factor: self.scale_factor,
+                scale_factor: self.scale_factor * self.render_scale.factor(),
             });
         }
     }
@@ -412,6 +487,7 @@ impl App {
                 MenuState::Closed => MenuState::Main { selected: 0 },
                 MenuState::Main { .. } => MenuState::Closed,
                 MenuState::Controls => MenuState::Main { selected: 1 },
+                MenuState::Options { .. } => MenuState::Main { selected: 2 },
             };
         }
 
@@ -447,6 +523,9 @@ impl App {
             self.menu_state = match activate {
                 Some(0) => MenuState::Closed,
                 Some(1) => MenuState::Controls,
+                Some(2) => MenuState::Options {
+                    selected: render_scale_index(self.render_scale),
+                },
                 _ => MenuState::Main { selected },
             };
         } else if self.menu_state == MenuState::Controls {
@@ -458,6 +537,49 @@ impl App {
                 || pressed.contains(&KeyCode::NumpadEnter)
             {
                 self.menu_state = MenuState::Main { selected: 1 };
+            }
+        } else if let MenuState::Options { mut selected } = self.menu_state {
+            let layout = menu_layout(w.min(OVERLAY_W), h.min(OVERLAY_H), MenuView::Options);
+            if pressed.contains(&KeyCode::ArrowUp) {
+                selected = (selected + layout.buttons.len() - 1) % layout.buttons.len();
+            }
+            if pressed.contains(&KeyCode::ArrowDown) {
+                selected = (selected + 1) % layout.buttons.len();
+            }
+            if let Some((x, y)) = mouse_pos {
+                if let Some(index) = layout
+                    .buttons
+                    .iter()
+                    .position(|&rect| point_in_rect(x, y, rect))
+                {
+                    selected = index;
+                }
+            }
+            let clicked = click.then(|| {
+                mouse_pos.and_then(|(x, y)| {
+                    layout
+                        .buttons
+                        .iter()
+                        .position(|&rect| point_in_rect(x, y, rect))
+                })
+            });
+            let activate = clicked.flatten().or_else(|| {
+                (pressed.contains(&KeyCode::Enter) || pressed.contains(&KeyCode::NumpadEnter))
+                    .then_some(selected)
+            });
+            match activate {
+                Some(index @ 0..=2) => {
+                    let scale = RenderScale::from_index(index);
+                    if self.render_scale != scale {
+                        self.render_scale = scale;
+                        if let Err(error) = save_render_scale(scale) {
+                            eprintln!("failed to save render scale: {error}");
+                        }
+                    }
+                    self.menu_state = MenuState::Options { selected: index };
+                }
+                Some(3) => self.menu_state = MenuState::Main { selected: 2 },
+                _ => self.menu_state = MenuState::Options { selected },
             }
         }
 
@@ -471,14 +593,21 @@ impl App {
             MenuState::Closed => None,
             MenuState::Main { selected } => Some((MenuView::Main, selected)),
             MenuState::Controls => Some((MenuView::Controls, 0)),
+            MenuState::Options { selected } => Some((MenuView::Options, selected)),
         };
         let overlay = overlay_spec.map(|(view, selected)| {
             let (sw, sh) = (w.min(OVERLAY_W), h.min(OVERLAY_H));
             self.overlay_pixels.resize(sw * sh, 0);
             self.overlay_pixels.fill(0);
-            let layout = self
-                .scene
-                .draw_menu(&mut self.overlay_pixels, sw, sh, view, selected);
+            let layout = self.scene.draw_menu(
+                &mut self.overlay_pixels,
+                sw,
+                sh,
+                view,
+                selected,
+                self.size,
+                self.render_scale.percent(),
+            );
             Overlay {
                 pixels: &self.overlay_pixels,
                 stride: sw,
@@ -490,7 +619,7 @@ impl App {
                 circles: &self.circles,
                 ambient: self.ambient,
                 overlay,
-                scale_factor: self.scale_factor,
+                scale_factor: self.scale_factor * self.render_scale.factor(),
             });
         }
     }
@@ -519,8 +648,8 @@ fn collect_fps_metadata(gpu_name: &str) -> FpsMetadata {
         other => other,
     };
     let total_memory = system.total_memory();
-    let total_memory_gb = (total_memory > 0)
-        .then(|| total_memory.saturating_add(512 * 1024 * 1024) / (1024 * 1024 * 1024));
+    let total_memory_mb =
+        (total_memory > 0).then(|| total_memory.saturating_add(512 * 1024) / (1024 * 1024));
 
     FpsMetadata {
         operating_system: format!("{operating_system} {architecture}"),
@@ -529,7 +658,73 @@ fn collect_fps_metadata(gpu_name: &str) -> FpsMetadata {
         } else {
             gpu_name.to_owned()
         },
-        total_memory_gb,
+        total_memory_mb,
+    }
+}
+
+fn window_icon() -> Icon {
+    let image = image::load_from_memory_with_format(
+        include_bytes!("../assets/icon.png"),
+        image::ImageFormat::Png,
+    )
+    .expect("embedded app icon must decode")
+    .to_rgba8();
+    let image = image::imageops::resize(&image, 64, 64, image::imageops::FilterType::Lanczos3);
+    Icon::from_rgba(image.into_raw(), 64, 64).expect("embedded app icon must be valid")
+}
+
+fn config_file_path() -> io::Result<PathBuf> {
+    let executable = std::env::current_exe()?;
+    let executable_directory = executable
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "executable has no parent"))?;
+    #[cfg(target_os = "macos")]
+    let directory = executable
+        .ancestors()
+        .find(|path| path.extension().is_some_and(|extension| extension == "app"))
+        .and_then(|app_bundle| app_bundle.parent())
+        .unwrap_or(executable_directory);
+    #[cfg(not(target_os = "macos"))]
+    let directory = executable_directory;
+    Ok(directory.join("newphew.conf"))
+}
+
+fn load_render_scale() -> RenderScale {
+    let path = match config_file_path() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("failed to locate render scale config: {error}");
+            return RenderScale::Full;
+        }
+    };
+    match fs::read_to_string(&path) {
+        Ok(contents) => match RenderScale::from_config(&contents) {
+            Some(scale) => scale,
+            None => {
+                eprintln!("invalid render scale in {}: using 100%", path.display());
+                RenderScale::Full
+            }
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => RenderScale::Full,
+        Err(error) => {
+            eprintln!(
+                "failed to read render scale config {}: {error}",
+                path.display()
+            );
+            RenderScale::Full
+        }
+    }
+}
+
+fn save_render_scale(scale: RenderScale) -> io::Result<()> {
+    fs::write(config_file_path()?, format!("{}%\n", scale.percent()))
+}
+
+fn render_scale_index(scale: RenderScale) -> usize {
+    match scale {
+        RenderScale::Half => 0,
+        RenderScale::ThreeQuarters => 1,
+        RenderScale::Full => 2,
     }
 }
 
@@ -676,8 +871,10 @@ mod tests {
             gpu: None,
             fps_metadata: None,
             scale_factor: 1.0,
+            render_scale: RenderScale::Full,
             ambient: 1.0,
             size: (720, 720),
+            render_size: (720, 720),
             focused: true,
             input: Input::default(),
             mouse_pos: None,

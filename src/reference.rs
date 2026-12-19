@@ -507,6 +507,7 @@ mod tests {
             pixels: &pixels,
             stride: 80,
             rect: (8, 8, 40, 10),
+            dest: (8, 8),
         };
         let Some(frame) = render_offscreen(
             w,

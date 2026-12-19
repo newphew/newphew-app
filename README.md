@@ -13,6 +13,8 @@ A tiny single-window app that does the do
 | `F` | Toggle FPS, frametime, movement count, system info, and render size |
 | `P` | Clear all circles and lights |
 | `Escape` | Pause and open the menu |
+| `M` | Show or hide the on-screen controls bar |
+| Touch | Tap to smack, drag to throw; the controls bar has the buttons (Android Back = `Escape`) |
 
 ## Lights
 
@@ -31,12 +33,29 @@ ray traced per pixel against every normal circle.
 | macOS | `Newphew.app` (universal) | `bash packaging/make-macos-app.sh` on a Mac |
 | Linux | `newphew-linux-x64.tar.gz` & `newphew-linux-x64.AppImage` | `cargo build --release`, then `bash packaging/make-linux-packages.sh` |
 
+| Android | `newphew-android-arm64.apk` | `bash packaging/make-android-apk.sh` (see below) |
+
 Linux build deps: `curl libasound2-dev libx11-dev libxkbcommon-dev libwayland-dev`.
 Linux runtime: ALSA (`libasound.so.2`), plus X11 or Wayland.
+
+### Android (sideloaded APK)
+
+One-time setup: install the Android SDK (build-tools + a platform), the NDK, a JDK, then
+`rustup target add aarch64-linux-android`. Set `ANDROID_HOME` if the SDK isn't in
+`~/Android/Sdk` (or `~/Library/Android/sdk` on macOS), then:
+
+    bash packaging/make-android-apk.sh
+    adb install -r newphew-android-arm64.apk
+
+The first run creates a signing key in `~/.config/newphew/` (with its password beside it).
+**Keep that key**: Android only installs an update over an existing copy if it is signed
+with the same key. Use `NEWPHEW_ABIS="arm64-v8a x86_64"` for an APK that also runs on an
+emulator. The app is a pure-native `NativeActivity` (no Java), min Android 7.
 
 ### Notes
 - Runs at 30 FPS while the window is unfocused.
 - Keeps the window square while resizing.
+- The pause menu and FPS panel are drawn at native resolution on top of the scene, so the render scale never affects them; the menu scales with the window size.
 - Uses logical window sizing and renders at the display's physical resolution for sharp high-DPI output.
 - Windows binary and macOS app are unsigned, so SmartScreen or Gatekeeper may warn on first launch.
 - uses a bundled Comic Relief font (SIL Open Font License, see `assets/ComicRelief-OFL.txt`).

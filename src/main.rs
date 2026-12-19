@@ -29,9 +29,83 @@ use audio::Smacks;
 use gpu::{FrameInput, Gpu, Overlay, OVERLAY_H, OVERLAY_W};
 use light::{Lighting, LIGHT_RADIUS, MAX_LIGHTS};
 use physics::{Circle, World};
-use render::{menu_layout, FpsMetadata, MenuView, Scene, DEFAULT_SIZE};
+use render::{
+    bar_height, bar_layout, menu_layout, ui_scale, FpsMetadata, MenuRect, MenuView, Scene,
+    DEFAULT_SIZE,
+};
 
 const MAX_THROW_SPEED: f32 = 1600.0;
+/// Menu size relative to the 720px design size. It follows the window size only; the
+/// render scale never affects the menu.
+fn menu_ui_scale(scene_side: usize) -> f32 {
+    ui_scale(scene_side)
+}
+
+/// Where the scene and the controls bar sit in the window (physical pixels).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SceneLayout {
+    /// Side of the square scene.
+    side: usize,
+    /// Top-left corner of the scene.
+    origin: (usize, usize),
+}
+
+/// Height of the window that holds a scene of `side` px (plus the bar, when shown).
+fn window_for_side(side: usize, controls: bool) -> (usize, usize) {
+    (side, side + if controls { bar_height(side) } else { 0 })
+}
+
+/// Largest scene side whose scene + bar fits in a window `height` px tall.
+fn side_for_height(height: usize, controls: bool) -> usize {
+    if !controls {
+        return height;
+    }
+    let mut side = (height as f32 / (1.0 + 136.0 / DEFAULT_SIZE as f32)) as usize;
+    while side > 1 && window_for_side(side, true).1 > height {
+        side -= 1;
+    }
+    while window_for_side(side + 1, true).1 <= height {
+        side += 1;
+    }
+    side
+}
+
+fn scene_layout(window: (usize, usize), controls: bool) -> SceneLayout {
+    let side = window.0.min(side_for_height(window.1, controls)).max(1);
+    SceneLayout {
+        side,
+        origin: ((window.0 - side) / 2, 0),
+    }
+}
+
+/// Which controls-bar button was pressed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BarAction {
+    Circle,
+    Light,
+    ToggleNine,
+    Clear,
+    Menu,
+}
+
+impl BarAction {
+    const ALL: [Self; 5] = [
+        Self::Circle,
+        Self::Light,
+        Self::ToggleNine,
+        Self::Clear,
+        Self::Menu,
+    ];
+}
+
+/// What the uploaded controls bar currently shows (to avoid re-uploading every frame).
+#[derive(Clone, Copy, PartialEq)]
+struct BarKey {
+    panel: MenuRect,
+    pressed: Option<usize>,
+    nine: bool,
+}
+
 /// Frame time while the window is unfocused (30 FPS).
 const UNFOCUSED_FRAME: Duration = Duration::from_millis(33);
 
@@ -107,8 +181,19 @@ struct App {
     scale_factor: f32,
     render_scale: RenderScale,
     ambient: f32,
+    /// Scene size in physical pixels (a square).
     size: (usize, usize),
+    /// Whole window in physical pixels (scene + controls bar).
+    window_size: (usize, usize),
+    scene_origin: (usize, usize),
     render_size: (usize, usize),
+    controls_visible: bool,
+    /// Controls bar button under the pointer while it is held down.
+    bar_pressed: Option<usize>,
+    /// "x9" toggle: spawn nine at a time, like holding Shift.
+    nine: bool,
+    bar_pixels: Vec<u32>,
+    bar_shown: Option<BarKey>,
     focused: bool,
     input: Input,
     mouse_pos: Option<(f32, f32)>,
@@ -141,7 +226,14 @@ fn main() {
         render_scale,
         ambient: 1.0,
         size: (DEFAULT_SIZE, DEFAULT_SIZE),
+        window_size: (DEFAULT_SIZE, DEFAULT_SIZE),
+        scene_origin: (0, 0),
         render_size: render_scale.dimensions((DEFAULT_SIZE, DEFAULT_SIZE)),
+        controls_visible: cfg!(target_os = "android"),
+        bar_pressed: None,
+        nine: false,
+        bar_pixels: Vec::new(),
+        bar_shown: None,
         focused: true,
         input: Input::default(),
         mouse_pos: None,
@@ -179,8 +271,11 @@ impl ApplicationHandler for App {
                 .expect("failed to create window"),
         );
         self.scale_factor = window.scale_factor() as f32;
-        let size = window.inner_size();
-        self.size = (size.width as usize, size.height as usize);
+        let inner = window.inner_size();
+        self.window_size = (inner.width as usize, inner.height as usize);
+        let layout = scene_layout(self.window_size, self.controls_visible);
+        self.size = (layout.side, layout.side);
+        self.scene_origin = layout.origin;
         self.render_size = self.render_scale.dimensions(self.size);
         let background = self.scene.render(self.render_size.0, self.render_size.1);
         let gpu = Gpu::new(
@@ -263,8 +358,8 @@ impl App {
         let background = self.scene.render(render_size.0, render_size.1);
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.resize(
-                self.size.0 as u32,
-                self.size.1 as u32,
+                self.window_size.0 as u32,
+                self.window_size.1 as u32,
                 render_size.0 as u32,
                 render_size.1 as u32,
                 &background,
@@ -288,36 +383,101 @@ impl App {
             self.input.click = false;
             return; // minimised
         }
-        if nw != nh {
-            let side = square_resize_side((nw, nh), self.size);
-            let _ = window.request_inner_size(PhysicalSize::new(side as u32, side as u32));
-            window.request_redraw();
-            return;
+        // Keep the window shaped like scene + controls bar (a square plus the bar).
+        // Android decides the window size itself, so it is only laid out there.
+        #[cfg(not(target_os = "android"))]
+        {
+            let controls = self.controls_visible;
+            let side = square_resize_side(
+                (nw, side_for_height(nh, controls)),
+                (
+                    self.window_size.0,
+                    side_for_height(self.window_size.1, controls),
+                ),
+            );
+            let wanted = window_for_side(side, controls);
+            if (nw, nh) != wanted {
+                let _ =
+                    window.request_inner_size(PhysicalSize::new(wanted.0 as u32, wanted.1 as u32));
+                window.request_redraw();
+                return;
+            }
         }
-        let size_changed = (nw, nh) != self.size;
-        if size_changed {
-            self.size = (nw, nh);
-        }
+        let layout = scene_layout((nw, nh), self.controls_visible);
+        let size_changed = (nw, nh) != self.window_size || layout.side != self.size.0;
+        self.window_size = (nw, nh);
+        self.size = (layout.side, layout.side);
+        self.scene_origin = layout.origin;
         self.scale_factor = window.scale_factor() as f32;
+        let side = layout.side;
         let (w, h) = (
-            (nw as f32 / self.scale_factor).round() as usize,
-            (nh as f32 / self.scale_factor).round() as usize,
+            (side as f32 / self.scale_factor).round() as usize,
+            (side as f32 / self.scale_factor).round() as usize,
         );
 
-        let mouse_pos = self
-            .mouse_pos
-            .map(|(x, y)| (x / self.scale_factor, y / self.scale_factor));
-        let pressed = std::mem::take(&mut self.input.pressed);
-        let click = std::mem::take(&mut self.input.click);
-        if self.handle_menu_input(&pressed, click, mouse_pos, w, h) {
+        // pointer in physical scene pixels, and in logical scene pixels for the game
+        let (ox, oy) = (layout.origin.0 as f32, layout.origin.1 as f32);
+        let scene_mouse_phys = self.mouse_pos.map(|(x, y)| (x - ox, y - oy));
+        let in_scene = scene_mouse_phys
+            .is_some_and(|(x, y)| x >= 0.0 && y >= 0.0 && x < side as f32 && y < side as f32);
+        let mouse_pos =
+            scene_mouse_phys.map(|(x, y)| (x / self.scale_factor, y / self.scale_factor));
+        let mut pressed = std::mem::take(&mut self.input.pressed);
+        let mut click = std::mem::take(&mut self.input.click);
+
+        if pressed.contains(&KeyCode::KeyM) {
+            self.controls_visible = !self.controls_visible;
+            self.bar_pressed = None;
+        }
+
+        // on-screen controls bar under the scene
+        let mut bar_spawn = false;
+        if !self.input.mouse_down {
+            self.bar_pressed = None;
+        }
+        if self.controls_visible {
+            let bar = bar_layout(nw, layout.origin.1 + side, side);
+            if let (true, Some((x, y))) = (click, self.mouse_pos) {
+                if let Some(index) = bar.buttons.iter().position(|&r| point_in_rect(x, y, r)) {
+                    click = false;
+                    self.bar_pressed = Some(index);
+                    let menu_open = self.menu_state != MenuState::Closed;
+                    match BarAction::ALL[index] {
+                        BarAction::Menu => pressed.push(KeyCode::Escape),
+                        // while the menu is open only its own buttons work
+                        _ if menu_open => {}
+                        BarAction::Circle => {
+                            pressed.push(KeyCode::KeyC);
+                            bar_spawn = true;
+                        }
+                        BarAction::Light => {
+                            pressed.push(KeyCode::KeyR);
+                            bar_spawn = true;
+                        }
+                        BarAction::ToggleNine => self.nine = !self.nine,
+                        BarAction::Clear => pressed.push(KeyCode::KeyP),
+                    }
+                } else if point_in_rect(x, y, bar.panel) {
+                    click = false; // a click on the bar background does nothing
+                }
+            }
+        }
+        self.sync_gpu_layout();
+
+        // the menu works in physical scene pixels, scaled by the scene size
+        if self.handle_menu_input(&pressed, click, scene_mouse_phys, side, side) {
             self.update_render_size(size_changed);
-            self.draw_menu_frame(w, h);
+            self.draw_menu_frame(side, side);
             return;
         }
+        // clicks outside the scene (empty space beside or below it) do nothing
+        let click = click && in_scene;
         self.update_render_size(size_changed);
         let was_pressed = |key: KeyCode| pressed.contains(&key);
         let mouse_down = self.input.mouse_down;
-        let shift = self.input.shift;
+        let shift = self.input.shift || self.nine;
+        // buttons drop new circles at the top centre rather than at the pointer
+        let spawn_mouse = if bar_spawn { None } else { mouse_pos };
 
         if was_pressed(KeyCode::KeyF) {
             self.show_fps = !self.show_fps;
@@ -342,7 +502,7 @@ impl App {
             let count = if shift { 9 } else { 1 };
             spawn_circles(
                 &mut self.circles,
-                mouse_pos,
+                spawn_mouse,
                 w as f32,
                 h as f32,
                 count,
@@ -355,7 +515,7 @@ impl App {
             if count > 0 {
                 spawn_circles(
                     &mut self.circles,
-                    mouse_pos,
+                    spawn_mouse,
                     w as f32,
                     h as f32,
                     count,
@@ -429,7 +589,7 @@ impl App {
         let mut panel = None;
         if self.show_fps {
             if let Some(metadata) = self.fps_metadata.as_ref() {
-                let (sw, sh) = (w.min(OVERLAY_W), h.min(OVERLAY_H));
+                let (sw, sh) = (side.min(OVERLAY_W), side.min(OVERLAY_H));
                 self.overlay_pixels.resize(sw * sh, 0);
                 let frame_time_ms = frame_time.as_secs_f64() * 1000.0;
                 let fps = 1.0 / frame_time.as_secs_f64().max(0.000_001);
@@ -448,6 +608,7 @@ impl App {
                         self.render_size,
                         self.render_scale.percent(),
                         metadata,
+                        self.scale_factor,
                     )
                     .map(|rect| (sw, rect));
             }
@@ -456,6 +617,7 @@ impl App {
             pixels: &self.overlay_pixels,
             stride,
             rect,
+            dest: (rect.0 + ox as usize, rect.1 + oy as usize),
         });
 
         if let Some(gpu) = self.gpu.as_mut() {
@@ -468,6 +630,51 @@ impl App {
         }
     }
 
+    /// Tell the GPU where the scene is and what the controls bar looks like.
+    fn sync_gpu_layout(&mut self) {
+        let controls = self.controls_visible;
+        let (side, origin, window) = (self.size.0, self.scene_origin, self.window_size);
+        let Some(gpu) = self.gpu.as_mut() else { return };
+        gpu.set_scene_rect(Some((
+            origin.0 as u32,
+            origin.1 as u32,
+            side as u32,
+            side as u32,
+        )));
+        if !controls {
+            if self.bar_shown.take().is_some() {
+                gpu.clear_bar();
+            }
+            return;
+        }
+        let layout = bar_layout(window.0, origin.1 + side, side);
+        let key = BarKey {
+            panel: layout.panel,
+            pressed: self.bar_pressed,
+            nine: self.nine,
+        };
+        if self.bar_shown == Some(key) {
+            return;
+        }
+        let (width, height) = (layout.panel.2, layout.panel.3);
+        self.bar_pixels.resize(width * height, 0);
+        let (pressed, nine) = (self.bar_pressed, self.nine);
+        self.scene.draw_bar(
+            &mut self.bar_pixels,
+            &layout,
+            |index| {
+                pressed == Some(index) || (nine && BarAction::ALL[index] == BarAction::ToggleNine)
+            },
+            ui_scale(side),
+        );
+        gpu.set_bar(
+            &self.bar_pixels,
+            (width, height),
+            (layout.panel.0, layout.panel.1),
+        );
+        self.bar_shown = Some(key);
+    }
+
     fn handle_menu_input(
         &mut self,
         pressed: &[KeyCode],
@@ -477,6 +684,7 @@ impl App {
         h: usize,
     ) -> bool {
         let escape = pressed.contains(&KeyCode::Escape);
+        let ui = menu_ui_scale(w);
         let was_open = self.menu_state != MenuState::Closed;
         if !was_open && !escape {
             return false;
@@ -492,7 +700,7 @@ impl App {
         }
 
         if let MenuState::Main { mut selected } = self.menu_state {
-            let layout = menu_layout(w.min(OVERLAY_W), h.min(OVERLAY_H), MenuView::Main);
+            let layout = menu_layout(w, h, MenuView::Main, ui);
             if pressed.contains(&KeyCode::ArrowUp) {
                 selected = (selected + layout.buttons.len() - 1) % layout.buttons.len();
             }
@@ -529,7 +737,7 @@ impl App {
                 _ => MenuState::Main { selected },
             };
         } else if self.menu_state == MenuState::Controls {
-            let layout = menu_layout(w.min(OVERLAY_W), h.min(OVERLAY_H), MenuView::Controls);
+            let layout = menu_layout(w, h, MenuView::Controls, ui);
             let clicked_back =
                 click && mouse_pos.is_some_and(|(x, y)| point_in_rect(x, y, layout.buttons[0]));
             if clicked_back
@@ -539,7 +747,7 @@ impl App {
                 self.menu_state = MenuState::Main { selected: 1 };
             }
         } else if let MenuState::Options { mut selected } = self.menu_state {
-            let layout = menu_layout(w.min(OVERLAY_W), h.min(OVERLAY_H), MenuView::Options);
+            let layout = menu_layout(w, h, MenuView::Options, ui);
             if pressed.contains(&KeyCode::ArrowUp) {
                 selected = (selected + layout.buttons.len() - 1) % layout.buttons.len();
             }
@@ -595,23 +803,32 @@ impl App {
             MenuState::Controls => Some((MenuView::Controls, 0)),
             MenuState::Options { selected } => Some((MenuView::Options, selected)),
         };
+        let scene_origin = self.scene_origin;
         let overlay = overlay_spec.map(|(view, selected)| {
-            let (sw, sh) = (w.min(OVERLAY_W), h.min(OVERLAY_H));
-            self.overlay_pixels.resize(sw * sh, 0);
-            self.overlay_pixels.fill(0);
+            let ui = menu_ui_scale(w);
+            // the buffer holds just the panel; the GPU places it on the output
+            let panel = menu_layout(w, h, view, ui).panel;
+            let (pw, ph) = (panel.2, panel.3);
+            self.overlay_pixels.resize(pw * ph, 0);
             let layout = self.scene.draw_menu(
                 &mut self.overlay_pixels,
-                sw,
-                sh,
+                pw,
+                ph,
                 view,
                 selected,
                 self.size,
                 self.render_scale.percent(),
+                (w, h),
+                ui,
             );
             Overlay {
                 pixels: &self.overlay_pixels,
-                stride: sw,
-                rect: layout.panel,
+                stride: pw,
+                rect: (0, 0, pw, ph),
+                dest: (
+                    layout.panel.0 + scene_origin.0,
+                    layout.panel.1 + scene_origin.1,
+                ),
             }
         });
         if let Some(gpu) = self.gpu.as_mut() {
@@ -874,7 +1091,14 @@ mod tests {
             render_scale: RenderScale::Full,
             ambient: 1.0,
             size: (720, 720),
+            window_size: (720, 720),
+            scene_origin: (0, 0),
             render_size: (720, 720),
+            controls_visible: false,
+            bar_pressed: None,
+            nine: false,
+            bar_pixels: Vec::new(),
+            bar_shown: None,
             focused: true,
             input: Input::default(),
             mouse_pos: None,

@@ -7,7 +7,8 @@
 //   1. circles   -> albedo texture   (vs_circle / fs_circle_albedo)
 //   2. lighting  -> output           (vs_full / fs_light): one shadow ray per pixel per light
 //   3. lights    -> output           (vs_circle / fs_circle_out)
-//   4. fps panel -> output           (vs_overlay / fs_overlay)
+//   4. scene     -> surface          (vs_present / fs_present)
+//   5. menu / fps panel -> surface   (vs_overlay / fs_overlay), at native resolution
 //
 // Colours in the albedo texture are sRGB-encoded (blended the same way the CPU
 // renderer used to); all lighting maths is done in linear light.
@@ -20,7 +21,9 @@ struct Params {
     n_blockers: u32,
     n_lights: u32,
     _pad: u32,
-    overlay: vec4<f32>, // x, y, w, h of the fps panel in pixels (w == 0: none)
+    overlay: vec4<f32>, // x, y, w, h of the menu / fps panel in output pixels (w == 0: none)
+    bar: vec4<f32>,     // x, y, w, h of the controls bar in output pixels (w == 0: none)
+    out_size: vec2<f32>, // size of the output surface in pixels
 }
 
 struct Circle {
@@ -243,18 +246,42 @@ fn fs_light(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 
 // ---------------------------------------------------------------- fps panel
 
+// Controls bar rows start this far down the overlay texture (OVERLAY_SLOT_H in gpu.rs).
+const BAR_ROW: i32 = 1024;
+
+struct OverlayVertexOutput {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(flat) slot: u32,
+}
+
+// Instance 0 draws the menu / fps panel, instance 1 the controls bar.
 @vertex
-fn vs_overlay(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+fn vs_overlay(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> OverlayVertexOutput {
     var corners = array<vec2<f32>, 6>(
         vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
         vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
     );
-    return to_ndc(params.overlay.xy + corners[vi] * params.overlay.zw);
+    var rect = params.overlay;
+    if ii == 1u {
+        rect = params.bar;
+    }
+    let p = rect.xy + corners[vi] * rect.zw;
+    var out: OverlayVertexOutput;
+    out.pos = vec4<f32>(p.x / params.out_size.x * 2.0 - 1.0, 1.0 - p.y / params.out_size.y * 2.0, 0.0, 1.0);
+    out.slot = ii;
+    return out;
 }
 
 @fragment
-fn fs_overlay(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let t = textureLoad(overlay_tex, vec2<i32>(frag.xy / params.scale_factor), 0);
+fn fs_overlay(i: OverlayVertexOutput) -> @location(0) vec4<f32> {
+    var rect = params.overlay;
+    var row = 0;
+    if i.slot == 1u {
+        rect = params.bar;
+        row = BAR_ROW;
+    }
+    let texel = vec2<i32>(i.pos.xy - rect.xy) + vec2<i32>(0, row);
+    let t = textureLoad(overlay_tex, texel, 0);
     return vec4<f32>(srgb_to_output(t.rgb), 1.0);
 }
 

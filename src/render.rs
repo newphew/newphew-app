@@ -41,12 +41,64 @@ const MENU_CONTROLS: [&str; 9] = [
     "Escape - open menu / go back",
 ];
 
-pub fn menu_layout(w: usize, h: usize, view: MenuView) -> MenuLayout {
-    let panel_width = 520.min(w);
+/// Largest UI scale. Keeps the widest UI (the 720 design-px controls bar) inside the
+/// 2048px-wide overlay texture and the tallest panel inside its 1024px slot.
+pub const MAX_UI_SCALE: f32 = 2.8;
+
+/// UI scale for a scene of `side` physical pixels, relative to the 720px design size.
+/// It follows the window, never the render scale.
+pub fn ui_scale(side: usize) -> f32 {
+    (side as f32 / DEFAULT_SIZE as f32).clamp(0.1, MAX_UI_SCALE)
+}
+
+pub const BAR_LABELS: [&str; 5] = ["Circle", "Light", "x9", "Clear", "Menu"];
+const BAR_DESIGN_HEIGHT: f32 = 136.0;
+
+/// Height in physical pixels of the on-screen controls bar under a scene of `side` px.
+pub fn bar_height(side: usize) -> usize {
+    px(BAR_DESIGN_HEIGHT, ui_scale(side))
+}
+
+/// Controls bar layout in window pixels: the bar sits at `y`, centred horizontally in
+/// a window `window_w` wide. `panel` is the bar, `buttons` follow `BAR_LABELS`.
+pub fn bar_layout(window_w: usize, y: usize, side: usize) -> MenuLayout {
+    let ui = ui_scale(side);
+    let height = bar_height(side);
+    let width = px(DEFAULT_SIZE as f32, ui).min(window_w);
+    let x0 = (window_w - width) / 2;
+    let (margin, gap) = (px(12.0, ui), px(10.0, ui));
+    let n = BAR_LABELS.len();
+    let button_width = width.saturating_sub(2 * margin + gap * (n - 1)) / n;
+    let button_height = height.saturating_sub(2 * margin);
+    let buttons = (0..n)
+        .map(|i| {
+            (
+                x0 + margin + i * (button_width + gap),
+                y + margin,
+                button_width,
+                button_height,
+            )
+        })
+        .collect();
+    MenuLayout {
+        panel: (x0, y, width, height),
+        buttons,
+    }
+}
+
+/// Scale a design-size (720px window) length by the menu UI scale.
+fn px(value: f32, ui: f32) -> usize {
+    (value * ui).round().max(0.0) as usize
+}
+
+/// Menu layout in window pixels. `ui` is the menu scale relative to the 720px design
+/// size: it follows the window size and is independent of the render scale.
+pub fn menu_layout(w: usize, h: usize, view: MenuView, ui: f32) -> MenuLayout {
+    let panel_width = px(520.0, ui).min(w);
     let panel_height = match view {
-        MenuView::Main => 256.min(h),
-        MenuView::Controls => 360.min(h),
-        MenuView::Options => 320.min(h),
+        MenuView::Main => px(256.0, ui).min(h),
+        MenuView::Controls => px(360.0, ui).min(h),
+        MenuView::Options => px(320.0, ui).min(h),
     };
     let panel = (
         (w - panel_width) / 2,
@@ -54,23 +106,29 @@ pub fn menu_layout(w: usize, h: usize, view: MenuView) -> MenuLayout {
         panel_width,
         panel_height,
     );
-    let x = panel.0 + 24;
-    let button_width = panel.2.saturating_sub(48);
-    let button_height = 42;
+    let x = panel.0 + px(24.0, ui);
+    let button_width = panel.2.saturating_sub(px(48.0, ui));
+    let button_height = px(42.0, ui);
     let buttons = match view {
-        MenuView::Main => vec![
-            (x, panel.1 + 56, button_width, button_height),
-            (x, panel.1 + 108, button_width, button_height),
-            (x, panel.1 + 160, button_width, button_height),
-        ],
+        MenuView::Main => [56.0, 108.0, 160.0]
+            .iter()
+            .map(|&y| (x, panel.1 + px(y, ui), button_width, button_height))
+            .collect(),
         MenuView::Controls => vec![(
             x,
-            panel.1 + 60 + MENU_CONTROLS.len() * 24 + 8,
+            panel.1 + px(60.0 + MENU_CONTROLS.len() as f32 * 24.0 + 8.0, ui),
             button_width,
             button_height,
         )],
         MenuView::Options => (0..4)
-            .map(|index| (x, panel.1 + 64 + index * 48, button_width, button_height))
+            .map(|index| {
+                (
+                    x,
+                    panel.1 + px(64.0 + index as f32 * 48.0, ui),
+                    button_width,
+                    button_height,
+                )
+            })
             .collect(),
     };
     MenuLayout { panel, buttons }
@@ -139,6 +197,7 @@ impl Scene {
         render_size: (usize, usize),
         render_scale_percent: u32,
         metadata: &FpsMetadata,
+        ui: f32,
     ) -> Option<(usize, usize, usize, usize)> {
         if w == 0 || h == 0 {
             return None;
@@ -158,7 +217,7 @@ impl Scene {
                 output_size.0, output_size.1, render_scale_percent, render_size.0, render_size.1
             ),
         ];
-        let font_size = 14.0;
+        let font_size = 14.0 * ui;
         let Some(line_metrics) = self.font.horizontal_line_metrics(font_size) else {
             return None;
         };
@@ -182,7 +241,7 @@ impl Scene {
             line_data.push((chars, pens));
         }
 
-        let (left, top, padding) = (8usize.min(w), 8usize.min(h), 6usize);
+        let (left, top, padding) = (px(8.0, ui).min(w), px(8.0, ui).min(h), px(6.0, ui));
         let panel_width = (text_width.ceil() as usize + padding * 2).min(w - left);
         let line_height = line_metrics.new_line_size.ceil() as usize;
         let panel_height = (line_height * line_data.len() + padding * 2).min(h - top);
@@ -231,6 +290,9 @@ impl Scene {
         Some((left, top, panel_width, panel_height))
     }
 
+    /// Draw the menu panel into `fb` (a `w` x `h` buffer holding just the panel, with
+    /// the panel's top-left at (0, 0)). `window` is the size of the window the panel is
+    /// centred in; the returned layout is in window coordinates.
     pub fn draw_menu(
         &self,
         fb: &mut [u32],
@@ -240,16 +302,25 @@ impl Scene {
         selected: usize,
         output_size: (usize, usize),
         active_scale_percent: u32,
+        window: (usize, usize),
+        ui: f32,
     ) -> MenuLayout {
-        let layout = menu_layout(w, h, view);
-        fill_rect(fb, w, h, layout.panel, pack(INK));
+        let layout = menu_layout(window.0, window.1, view, ui);
+        let (ox, oy) = (layout.panel.0, layout.panel.1);
+        let local = |rect: MenuRect| (rect.0 - ox, rect.1 - oy, rect.2, rect.3);
+        let panel = local(layout.panel);
+        let buttons: Vec<MenuRect> = layout.buttons.iter().map(|&r| local(r)).collect();
+
+        fill_rect(fb, w, h, panel, pack(INK));
         fill_rect(
             fb,
             w,
             h,
-            (layout.panel.0, layout.panel.1, layout.panel.2, 2),
+            (panel.0, panel.1, panel.2, px(2.0, ui).max(1)),
             pack(MENU_SELECTED),
         );
+        let centre_x = panel.0 as f32 + panel.2 as f32 / 2.0;
+        let (title_size, text_size) = (24.0 * ui, 14.0 * ui);
 
         match view {
             MenuView::Main => {
@@ -258,9 +329,9 @@ impl Scene {
                     w,
                     h,
                     "Paused",
-                    24.0,
-                    layout.panel.0 as f32 + layout.panel.2 as f32 / 2.0,
-                    layout.panel.1 as f32 + 18.0,
+                    title_size,
+                    centre_x,
+                    18.0 * ui,
                     WHITE,
                     true,
                 );
@@ -268,14 +339,7 @@ impl Scene {
                     .iter()
                     .enumerate()
                 {
-                    self.draw_menu_button(
-                        fb,
-                        w,
-                        h,
-                        layout.buttons[index],
-                        label,
-                        index == selected,
-                    );
+                    self.draw_menu_button(fb, w, h, buttons[index], label, index == selected, ui);
                 }
             }
             MenuView::Controls => {
@@ -284,9 +348,9 @@ impl Scene {
                     w,
                     h,
                     "Controls",
-                    24.0,
-                    layout.panel.0 as f32 + layout.panel.2 as f32 / 2.0,
-                    layout.panel.1 as f32 + 18.0,
+                    title_size,
+                    centre_x,
+                    18.0 * ui,
                     WHITE,
                     true,
                 );
@@ -296,14 +360,14 @@ impl Scene {
                         w,
                         h,
                         label,
-                        14.0,
-                        layout.panel.0 as f32 + 24.0,
-                        layout.panel.1 as f32 + 60.0 + index as f32 * 24.0,
+                        text_size,
+                        24.0 * ui,
+                        (60.0 + index as f32 * 24.0) * ui,
                         WHITE,
                         false,
                     );
                 }
-                self.draw_menu_button(fb, w, h, layout.buttons[0], "Back to menu", selected == 0);
+                self.draw_menu_button(fb, w, h, buttons[0], "Back to menu", selected == 0, ui);
             }
             MenuView::Options => {
                 self.draw_text(
@@ -311,9 +375,9 @@ impl Scene {
                     w,
                     h,
                     "Options",
-                    24.0,
-                    layout.panel.0 as f32 + layout.panel.2 as f32 / 2.0,
-                    layout.panel.1 as f32 + 16.0,
+                    title_size,
+                    centre_x,
+                    16.0 * ui,
                     WHITE,
                     true,
                 );
@@ -322,9 +386,9 @@ impl Scene {
                     w,
                     h,
                     &format!("Current render scale: {active_scale_percent}%"),
-                    14.0,
-                    layout.panel.0 as f32 + 24.0,
-                    layout.panel.1 as f32 + 44.0,
+                    text_size,
+                    24.0 * ui,
+                    44.0 * ui,
                     WHITE,
                     false,
                 );
@@ -339,19 +403,54 @@ impl Scene {
                     )
                 });
                 for (index, label) in labels.iter().enumerate() {
-                    self.draw_menu_button(
-                        fb,
-                        w,
-                        h,
-                        layout.buttons[index],
-                        label,
-                        index == selected,
-                    );
+                    self.draw_menu_button(fb, w, h, buttons[index], label, index == selected, ui);
                 }
-                self.draw_menu_button(fb, w, h, layout.buttons[3], "Back to menu", selected == 3);
+                self.draw_menu_button(fb, w, h, buttons[3], "Back to menu", selected == 3, ui);
             }
         }
         layout
+    }
+
+    /// Draw the controls bar into `fb` (a buffer holding just the bar, `layout.panel`
+    /// sized). `layout` is in window coordinates; `lit` buttons are drawn highlighted.
+    pub fn draw_bar(
+        &self,
+        fb: &mut [u32],
+        layout: &MenuLayout,
+        lit: impl Fn(usize) -> bool,
+        ui: f32,
+    ) {
+        let (ox, oy, w, h) = layout.panel;
+        fill_rect(fb, w, h, (0, 0, w, h), pack(INK));
+        fill_rect(fb, w, h, (0, 0, w, px(2.0, ui).max(1)), pack(MENU_SELECTED));
+        let size = 20.0 * ui;
+        let line_height = self
+            .font
+            .horizontal_line_metrics(size)
+            .map_or(size, |m| m.new_line_size);
+        for (index, label) in BAR_LABELS.iter().enumerate() {
+            let rect = layout.buttons[index];
+            let rect = (rect.0 - ox, rect.1 - oy, rect.2, rect.3);
+            let selected = lit(index);
+            fill_rect(
+                fb,
+                w,
+                h,
+                rect,
+                pack(if selected { MENU_SELECTED } else { MENU_BUTTON }),
+            );
+            self.draw_text(
+                fb,
+                w,
+                h,
+                label,
+                size,
+                rect.0 as f32 + rect.2 as f32 / 2.0,
+                rect.1 as f32 + (rect.3 as f32 - line_height) / 2.0,
+                if selected { INK } else { WHITE },
+                true,
+            );
+        }
     }
 
     fn draw_menu_button(
@@ -362,6 +461,7 @@ impl Scene {
         rect: MenuRect,
         label: &str,
         selected: bool,
+        ui: f32,
     ) {
         let background = if selected { MENU_SELECTED } else { MENU_BUTTON };
         fill_rect(fb, w, h, rect, pack(background));
@@ -370,9 +470,9 @@ impl Scene {
             w,
             h,
             label,
-            18.0,
+            18.0 * ui,
             rect.0 as f32 + rect.2 as f32 / 2.0,
-            rect.1 as f32 + 9.0,
+            rect.1 as f32 + 9.0 * ui,
             if selected { INK } else { WHITE },
             true,
         );
@@ -667,6 +767,7 @@ mod tests {
             (720, 720),
             67,
             &metadata,
+            1.0,
         );
         assert_eq!(fb[8 * w + 8], pack(INK));
         assert_eq!(fb[100 * w + 8], pack(INK));
@@ -678,15 +779,45 @@ mod tests {
         let scene = Scene::new();
         let (w, h) = (720usize, 720usize);
         let mut fb = vec![0; w * h];
-        let main = scene.draw_menu(&mut fb, w, h, MenuView::Main, 0, (1080, 1080), 100);
+        let main = scene.draw_menu(
+            &mut fb,
+            w,
+            h,
+            MenuView::Main,
+            0,
+            (1080, 1080),
+            100,
+            (w, h),
+            1.0,
+        );
         assert_eq!(main.panel, (100, 232, 520, 256));
         assert_eq!(main.buttons.len(), 3);
 
-        let controls = scene.draw_menu(&mut fb, w, h, MenuView::Controls, 0, (1080, 1080), 100);
+        let controls = scene.draw_menu(
+            &mut fb,
+            w,
+            h,
+            MenuView::Controls,
+            0,
+            (1080, 1080),
+            100,
+            (w, h),
+            1.0,
+        );
         assert_eq!(controls.panel, (100, 180, 520, 360));
         assert_eq!(controls.buttons.len(), 1);
 
-        let options = scene.draw_menu(&mut fb, w, h, MenuView::Options, 0, (1080, 1080), 50);
+        let options = scene.draw_menu(
+            &mut fb,
+            w,
+            h,
+            MenuView::Options,
+            0,
+            (1080, 1080),
+            50,
+            (w, h),
+            1.0,
+        );
         assert_eq!(options.panel, (100, 200, 520, 320));
         assert_eq!(options.buttons.len(), 4);
         assert!(fb.contains(&pack(WHITE)));

@@ -14,9 +14,12 @@ use crate::physics::Circle;
 use bytemuck::{Pod, Zeroable};
 use std::sync::Arc;
 
-/// Size of the FPS panel texture in logical pixels.
-pub const OVERLAY_W: usize = 1024;
-pub const OVERLAY_H: usize = 1024;
+/// Size of the overlay (menu / FPS panel) texture in output pixels.
+pub const OVERLAY_W: usize = 2048;
+pub const OVERLAY_H: usize = 2048;
+/// The overlay texture holds two slots, one above the other: the menu / FPS panel in
+/// rows `0..OVERLAY_SLOT_H` and the controls bar in the rows below.
+pub const OVERLAY_SLOT_H: usize = OVERLAY_H / 2;
 
 const INITIAL_CAPACITY: usize = 256;
 const ALBEDO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -42,14 +45,20 @@ struct Params {
     n_lights: u32,
     _pad: u32,
     overlay: [f32; 4],
+    bar: [f32; 4],
+    out_size: [f32; 2],
+    _pad2: [f32; 2],
 }
 
-/// A pre-drawn panel (0x00RRGGBB pixels, `stride` per row, in logical coordinates).
+/// A pre-drawn panel (0x00RRGGBB pixels, `stride` per row). It is drawn at native
+/// output resolution, so the render scale never affects it.
 pub struct Overlay<'a> {
     pub pixels: &'a [u32],
     pub stride: usize,
-    /// (x, y, width, height) of the part to show.
+    /// (x, y, width, height) of the part of `pixels` to show.
     pub rect: (usize, usize, usize, usize),
+    /// Top-left corner of that part on the output, in output pixels.
+    pub dest: (usize, usize),
 }
 
 pub struct FrameInput<'a> {
@@ -65,6 +74,11 @@ pub struct Renderer {
     srgb_out: bool,
     output_format: wgpu::TextureFormat,
     size: (u32, u32),
+    output_size: (u32, u32),
+    /// Where the scene is drawn on the output (x, y, w, h); `None` = the whole output.
+    scene_rect: Option<(u32, u32, u32, u32)>,
+    /// Controls bar on the output (x, y, w, h); zero width = none.
+    bar_rect: [f32; 4],
 
     base_tex: wgpu::Texture,
     albedo_tex: wgpu::Texture,
@@ -331,6 +345,9 @@ impl Renderer {
             srgb_out: out_format.has_srgb_suffix(),
             output_format: out_format,
             size: (w.max(1), h.max(1)),
+            output_size: (w.max(1), h.max(1)),
+            scene_rect: None,
+            bar_rect: [0.0; 4],
             base_tex,
             albedo_tex,
             scene_output_tex,
@@ -494,6 +511,38 @@ impl Renderer {
         })
     }
 
+    /// Size of the surface the overlay is drawn onto (defaults to the render size).
+    pub fn set_output_size(&mut self, w: u32, h: u32) {
+        self.output_size = (w.max(1), h.max(1));
+    }
+
+    /// Place the scene on the output; the rest of the output shows the bar background.
+    pub fn set_scene_rect(&mut self, rect: Option<(u32, u32, u32, u32)>) {
+        self.scene_rect = rect;
+    }
+
+    /// Upload the controls bar (`size.0` x `size.1` pixels, tightly packed) and show it
+    /// with its top-left at `dest` on the output. It stays until replaced or cleared.
+    pub fn set_bar(&mut self, pixels: &[u32], size: (usize, usize), dest: (usize, usize)) {
+        let (w, h) = (size.0.min(OVERLAY_W), size.1.min(OVERLAY_SLOT_H));
+        if w == 0 || h == 0 || pixels.len() < size.0 * h {
+            self.bar_rect = [0.0; 4];
+            return;
+        }
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for row in 0..h {
+            for &p in &pixels[row * size.0..row * size.0 + w] {
+                rgba.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, 255]);
+            }
+        }
+        self.write_rgba(&self.overlay_tex, (0, OVERLAY_SLOT_H), (w, h), &rgba);
+        self.bar_rect = [dest.0 as f32, dest.1 as f32, w as f32, h as f32];
+    }
+
+    pub fn clear_bar(&mut self) {
+        self.bar_rect = [0.0; 4];
+    }
+
     /// Resize the scene and upload the new pre-rendered background (0x00RRGGBB).
     pub fn resize(&mut self, w: u32, h: u32, background: &[u32]) {
         let (w, h) = (w.max(1), h.max(1));
@@ -612,8 +661,8 @@ impl Renderer {
 
         let overlay_rect = match &frame.overlay {
             Some(o) => {
-                let (x, y) = (o.rect.0.min(OVERLAY_W), o.rect.1.min(OVERLAY_H));
-                let (w, h) = (o.rect.2.min(OVERLAY_W - x), o.rect.3.min(OVERLAY_H - y));
+                let (x, y) = (o.rect.0, o.rect.1);
+                let (w, h) = (o.rect.2.min(OVERLAY_W), o.rect.3.min(OVERLAY_SLOT_H));
                 if w > 0 && h > 0 {
                     self.rgba.clear();
                     self.rgba.reserve(w * h * 4);
@@ -629,14 +678,9 @@ impl Renderer {
                         }
                     }
                     let rgba = std::mem::take(&mut self.rgba);
-                    self.write_rgba(&self.overlay_tex, (x, y), (w, h), &rgba);
+                    self.write_rgba(&self.overlay_tex, (0, 0), (w, h), &rgba);
                     self.rgba = rgba;
-                    [
-                        x as f32 * scale_factor,
-                        y as f32 * scale_factor,
-                        w as f32 * scale_factor,
-                        h as f32 * scale_factor,
-                    ]
+                    [o.dest.0 as f32, o.dest.1 as f32, w as f32, h as f32]
                 } else {
                     [0.0; 4]
                 }
@@ -653,6 +697,9 @@ impl Renderer {
             n_lights: (n_total - n_blockers) as u32,
             _pad: 0,
             overlay: overlay_rect,
+            bar: self.bar_rect,
+            out_size: [self.output_size.0 as f32, self.output_size.1 as f32],
+            _pad2: [0.0; 2],
         };
         self.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
@@ -725,10 +772,6 @@ impl Renderer {
                 pass.set_vertex_buffer(0, self.circle_buf.slice(0..n_total as u64 * stride));
                 pass.draw(0..6, n_blockers as u32..n_total as u32);
             }
-            if overlay_rect[2] > 0.0 {
-                pass.set_pipeline(&self.overlay_pipeline);
-                pass.draw(0..6, 0..1);
-            }
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -738,7 +781,7 @@ impl Renderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        load: wgpu::LoadOp::Clear(background_clear(self.srgb_out)),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -751,9 +794,47 @@ impl Renderer {
             pass.set_bind_group(0, &self.group0, &[]);
             pass.set_bind_group(1, &self.group1, &[]);
             pass.set_bind_group(2, &self.present_group, &[]);
+            let (out_w, out_h) = (self.output_size.0 as f32, self.output_size.1 as f32);
+            if let Some((x, y, w, h)) = self.scene_rect {
+                let (x, y) = ((x as f32).min(out_w - 1.0), (y as f32).min(out_h - 1.0));
+                let (w, h) = (
+                    (w as f32).min(out_w - x).max(1.0),
+                    (h as f32).min(out_h - y).max(1.0),
+                );
+                pass.set_viewport(x, y, w, h, 0.0, 1.0);
+            }
             pass.draw(0..3, 0..1);
+            // menu / FPS panel and controls bar: on top of the upscaled scene, at
+            // native resolution
+            if overlay_rect[2] > 0.0 || self.bar_rect[2] > 0.0 {
+                pass.set_viewport(0.0, 0.0, out_w, out_h, 0.0, 1.0);
+                pass.set_pipeline(&self.overlay_pipeline);
+                pass.draw(0..6, 0..2);
+            }
         }
         self.queue.submit([encoder.finish()]);
+    }
+}
+
+/// Colour of the output outside the scene (the controls bar background).
+fn background_clear(srgb_out: bool) -> wgpu::Color {
+    let channel = |v: u8| {
+        let c = v as f64 / 255.0;
+        if srgb_out {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        } else {
+            c
+        }
+    };
+    wgpu::Color {
+        r: channel(0x1f),
+        g: channel(0x4d),
+        b: channel(0x0f),
+        a: 1.0,
     }
 }
 
@@ -828,6 +909,7 @@ impl Gpu {
         surface.configure(&device, &config);
         let mut renderer = Renderer::new(&device, &queue, format, render_size.0, render_size.1);
         renderer.resize(render_size.0, render_size.1, background);
+        renderer.set_output_size(config.width, config.height);
         Ok(Self {
             surface,
             device,
@@ -842,6 +924,18 @@ impl Gpu {
         &self.adapter_name
     }
 
+    pub fn set_scene_rect(&mut self, rect: Option<(u32, u32, u32, u32)>) {
+        self.renderer.set_scene_rect(rect);
+    }
+
+    pub fn set_bar(&mut self, pixels: &[u32], size: (usize, usize), dest: (usize, usize)) {
+        self.renderer.set_bar(pixels, size, dest);
+    }
+
+    pub fn clear_bar(&mut self) {
+        self.renderer.clear_bar();
+    }
+
     /// Resize the swap chain and the scene; `background` is the new pre-rendered backdrop.
     pub fn resize(&mut self, w: u32, h: u32, render_w: u32, render_h: u32, background: &[u32]) {
         self.config.width = w.max(1);
@@ -849,6 +943,8 @@ impl Gpu {
         self.surface.configure(&self.device, &self.config);
         self.renderer
             .resize(render_w.max(1), render_h.max(1), background);
+        self.renderer
+            .set_output_size(self.config.width, self.config.height);
     }
 
     pub fn render(&mut self, frame: &FrameInput) {
@@ -866,6 +962,8 @@ impl Gpu {
             S::Timeout | S::Occluded | S::Validation => return,
         };
         let view = texture.texture.create_view(&Default::default());
+        self.renderer
+            .set_output_size(texture.texture.width(), texture.texture.height());
         self.renderer.render(&view, frame);
         self.queue.present(texture);
     }
